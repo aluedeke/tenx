@@ -112,15 +112,23 @@ fn domain() -> String {
 /// disappear.
 fn unload_from(domain: &str) -> Result<()> {
     let target = format!("{domain}/{LABEL}");
-    if run(Command::new("launchctl").args(["bootout", &target]))?.status.success() {
-        for _ in 0..50 {
-            if !run(Command::new("launchctl").args(["print", &target]))?.status.success() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+    if !loaded_in(domain)? {
+        return Ok(());
     }
-    Ok(())
+    let out = run(Command::new("launchctl").args(["bootout", &target]))?;
+    for _ in 0..50 {
+        if !loaded_in(domain)? {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Still there: loading a second copy would only fight it for the port.
+    bail!("could not unload {target}: {}", String::from_utf8_lossy(&out.stderr).trim())
+}
+
+/// launchd has the service loaded in `domain`.
+fn loaded_in(domain: &str) -> Result<bool> {
+    Ok(run(Command::new("launchctl").args(["print", &format!("{domain}/{LABEL}")]))?.status.success())
 }
 
 /// Write the loader that puts the service into the user domain at each login.
@@ -215,24 +223,20 @@ pub fn restart() -> Result<()> {
         // tenx can't be located, a plain restart is still the better answer.
         let path = plist_path()?;
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        // Installed by a release that ran it in the screen login's domain:
-        // rewrite it for the user domain (with the loader) and move it there.
-        let moved = service::with_background_session(&text);
-        let text = moved.clone().unwrap_or(text);
+        // Installed by a release that ran it in the screen login's domain (or
+        // still loaded there): rewrite it for the user domain, with the
+        // loader, and move it. The program Homebrew's tenx wants is put in
+        // on the same reload.
         let want = homebrew_program().map(|p| p.to_string_lossy().into_owned());
-        let repoint = want.and_then(|want| Some((service::launchd_program(&text).filter(|have| *have != want)?, want)));
-        if moved.is_some() || repoint.is_some() {
-            let text = match &repoint {
-                Some((_, want)) => service::with_launchd_program(&text, want).with_context(|| format!("{}: no ProgramArguments", path.display()))?,
-                None => text,
-            };
-            write(&path, &text)?;
+        let plan = service::restart_plan(&text, want.as_deref(), loaded_in(&service::old_launchd_domain(uid()))?);
+        if let Some(text) = &plan.rewrite {
+            write(&path, text)?;
             write_loader(&path)?;
             reload_plist(&path)?;
-            if moved.is_some() {
+            if plan.moved {
                 println!("moved tenx web to launchd's user domain (the screen login's ends with a logout or a WindowServer crash)");
             }
-            match repoint {
+            match plan.repoint {
                 Some((have, want)) => println!("restarted tenx web, now running {want} (was {have})"),
                 None => println!("restarted tenx web"),
             }
@@ -263,6 +267,9 @@ pub fn uninstall() -> Result<()> {
         let path = plist_path()?;
         unload_from(&service::old_launchd_domain(uid()))?;
         unload_from(&domain())?;
+        // The loader ran at login and is done; take it out of the screen
+        // login's domain with its file (fails harmlessly when it isn't there).
+        let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LOADER_LABEL}", service::old_launchd_domain(uid()))]));
         let loader = loader_path()?;
         if loader.exists() {
             std::fs::remove_file(&loader).with_context(|| format!("remove {}", loader.display()))?;
@@ -309,6 +316,9 @@ pub fn status() -> Result<()> {
             text.lines().map(str::trim).find_map(|l| l.strip_prefix(name).map(|v| v.trim_start_matches([' ', '=']).trim().to_string()))
         };
         println!("installed {}", path.display());
+        if loaded_in(&service::old_launchd_domain(uid()))? {
+            println!("  also loaded in {}, which a logout ends: `tenx web service restart` takes it out", service::old_launchd_domain(uid()));
+        }
         if let Some(program) = field("program") {
             println!("  runs  {program}");
         }

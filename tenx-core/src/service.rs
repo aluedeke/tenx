@@ -184,17 +184,66 @@ pub fn with_launchd_program(plist: &str, program: &str) -> Option<String> {
     Some(format!("{}{}{}", &plist[..r.start], xml(program), &plist[r.end..]))
 }
 
-/// An installed plist from a release that ran the service in the screen
-/// login's domain, made loadable into [`launchd_domain`]: with
-/// `LimitLoadToSessionType` `Background`, everything else kept. `None` when
-/// it already says where it loads (`service restart` then leaves it alone),
-/// or isn't a plist.
+/// The value of `LimitLoadToSessionType` when it is a single string, and
+/// where that string's text sits.
+fn session_type_span(plist: &str) -> Option<std::ops::Range<usize>> {
+    let key = plist.find("<key>LimitLoadToSessionType</key>")? + "<key>LimitLoadToSessionType</key>".len();
+    let rest = &plist[key..];
+    let open = rest.find('<')?;
+    let start = key + open + "<string>".len();
+    rest[open..].starts_with("<string>").then_some(())?;
+    let end = start + plist[start..].find("</string>")?;
+    Some(start..end)
+}
+
+/// An installed plist made loadable into [`launchd_domain`]: with
+/// `LimitLoadToSessionType` `Background`, everything else kept — added to a
+/// plist from a release that ran the service in the screen login's domain,
+/// or put in place of another single session type. `None` when it already
+/// says `Background`, or when it can't be changed safely (a list of types,
+/// not a plist).
 pub fn with_background_session(plist: &str) -> Option<String> {
     if plist.contains("<key>LimitLoadToSessionType</key>") {
-        return None;
+        let r = session_type_span(plist)?;
+        return (plist[r.clone()].trim() != "Background").then(|| format!("{}Background{}", &plist[..r.start], &plist[r.end..]));
     }
     let end = plist.rfind("</dict>")?;
     Some(format!("{}  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n{}", &plist[..end], &plist[end..]))
+}
+
+/// What `tenx web service restart` does with an installed plist.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestartPlan {
+    /// The plist to write before reloading, when it changes.
+    pub rewrite: Option<String>,
+    /// It ran in the screen login's domain and moves to the user domain.
+    pub moved: bool,
+    /// The program changes: (from, to).
+    pub repoint: Option<(String, String)>,
+}
+
+impl RestartPlan {
+    /// Unload and load again (the file changed), rather than a plain restart.
+    pub fn reloads(&self) -> bool {
+        self.rewrite.is_some()
+    }
+}
+
+/// [`RestartPlan`] for the installed `plist`, `want` being the program
+/// Homebrew's tenx wants it to run (see `service_program`), if any.
+/// `loaded_in_old_domain`: launchd has it in [`old_launchd_domain`] — then it
+/// is reloaded (which moves it) even when the file needs no change.
+pub fn restart_plan(plist: &str, want: Option<&str>, loaded_in_old_domain: bool) -> RestartPlan {
+    let moved_text = with_background_session(plist);
+    let moved = moved_text.is_some() || loaded_in_old_domain;
+    let text = moved_text.unwrap_or_else(|| plist.to_string());
+    let repoint = want.and_then(|want| Some((launchd_program(&text).filter(|have| have != want)?, want.to_string())));
+    let text = match &repoint {
+        Some((_, want)) => with_launchd_program(&text, want).unwrap_or(text),
+        None => text,
+    };
+    let rewrite = (moved || repoint.is_some()).then_some(text);
+    RestartPlan { rewrite, moved, repoint }
 }
 
 /// systemd's quoting for one word of `ExecStart=` / `Environment=`.
@@ -260,6 +309,39 @@ mod tests {
         // Already there (written by this release), or not a plist at all: left alone.
         assert_eq!(with_background_session(&new), None);
         assert_eq!(with_background_session("garbage"), None);
+    }
+
+    #[test]
+    fn another_session_type_becomes_background() {
+        let aqua = launchd_plist(&unit()).replace("<string>Background</string>", "<string>Aqua</string>");
+        assert_eq!(with_background_session(&aqua).unwrap(), launchd_plist(&unit()));
+        // plutil's layout, tabs and all.
+        let tabs = "<dict>\n\t<key>LimitLoadToSessionType</key>\n\t<string>Background</string>\n</dict>";
+        assert_eq!(with_background_session(tabs), None);
+        // A list of session types is left alone: not ours to rewrite.
+        assert_eq!(with_background_session("<dict><key>LimitLoadToSessionType</key><array><string>Aqua</string></array></dict>"), None);
+    }
+
+    #[test]
+    fn restart_moves_repoints_or_just_restarts() {
+        let current = launchd_plist(&unit());
+        let old = current.replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", "");
+        // Nothing to change: a plain restart.
+        assert_eq!(restart_plan(&current, Some("/Users/a b/bin/tenx"), false), RestartPlan { rewrite: None, moved: false, repoint: None });
+        assert!(!restart_plan(&current, None, false).reloads());
+        // An older install: moved, file rewritten.
+        let p = restart_plan(&old, None, false);
+        assert!(p.moved && p.reloads() && p.repoint.is_none());
+        assert_eq!(p.rewrite, with_background_session(&old));
+        // The file is right, but launchd still has it in the screen login's domain: reload moves it.
+        let p = restart_plan(&current, None, true);
+        assert!(p.moved && p.rewrite.as_deref() == Some(current.as_str()));
+        // Both at once: one rewrite with the new program and the session type.
+        let p = restart_plan(&old, Some("/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx"), false);
+        assert_eq!(p.repoint, Some(("/Users/a b/bin/tenx".into(), "/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx".into())));
+        let text = p.rewrite.unwrap();
+        assert!(text.contains("<string>Background</string>"));
+        assert_eq!(launchd_program(&text).as_deref(), Some("/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx"));
     }
 
     #[test]
