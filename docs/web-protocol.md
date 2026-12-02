@@ -257,7 +257,7 @@ long-press (a bottom sheet) — for open, unlock (`locked`), links (`links`), re
 repos, close, pin / unpin (`pinned`, also a 📌 on the row) and delete; on touch a swipe uncovers allow / deny (left) or
 delete (right). A row whose agent asked for a schedule to be turned on has
 `asks` (`<workspace>/<name>`, oldest first), is filed under WAITING FOR INPUT
-and its `reason` is `⏰ turn on schedule <title>?`; its chip's "review" button,
+and its `reason` is `◷ turn on schedule <title>?`; its chip's "review" button,
 its menu's "review schedule", and `u` with that row selected (when it has no
 secrets, which `u` unlocks first), open the page's approval form for `asks[0]`
 and send nothing. `A`/`D` stay the permission prompt's: on such a row the column

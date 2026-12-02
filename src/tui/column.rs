@@ -4192,7 +4192,7 @@ fn row_reason(row: &Row) -> Option<(String, &'static palette::Rgb, &'static pale
             String::new()
         };
         Some((
-            format!("⏰ turn on schedule {}?{more}", ask.title),
+            format!("{RUN_MARK} turn on schedule {}?{more}", ask.title),
             &palette::WARN,
             &palette::CHIP_INPUT_BG,
         ))
@@ -4846,7 +4846,7 @@ mod tests {
         assert_eq!(row.live_section(), tenx_core::status::TaskGroup::Waiting);
         assert_eq!(
             row_reason(row).unwrap().0,
-            "⏰ turn on schedule Nightly deps?"
+            "◷ turn on schedule Nightly deps?"
         );
         c.rows[i].asks.push(crate::snapshot::Ask {
             id: "acme/weekly".into(),
@@ -4854,7 +4854,7 @@ mod tests {
         });
         assert_eq!(
             row_reason(&c.rows[i]).unwrap().0,
-            "⏰ turn on schedule Nightly deps? +1"
+            "◷ turn on schedule Nightly deps? +1"
         );
     }
 

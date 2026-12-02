@@ -89,7 +89,7 @@ function view(st) {
       wants: t.glyph === '🔒' && !st.rejected?.includes(t.id) ? WANTS : [],
       // The task whose agent asked for the waiting schedule (view.rs `asks`).
       ...(asking(st) && t.id === APPROVAL.asked_by.id
-        ? { asks: [APPROVAL.id], reason: { label: `⏰ turn on schedule ${APPROVAL.title}?`, fg: C.warn, bg: '#3a2e18' } }
+        ? { asks: [APPROVAL.id], reason: { label: `◷ turn on schedule ${APPROVAL.title}?`, fg: C.warn, bg: '#3a2e18' } }
         : {}),
     });
     for (const s of t.subs ?? []) {

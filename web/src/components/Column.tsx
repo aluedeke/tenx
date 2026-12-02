@@ -360,7 +360,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     pieces.push(
       <span key="reason" className="split" data-testid="answer">
         <span className="s0" style={{ color: task.reason.fg, background: task.reason.bg }}>
-          {task.reason.label}
+          {withClock(task.reason.label)}
         </span>
         <button
           type="button"
@@ -395,7 +395,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     pieces.push(
       <span key="reason" className="split" data-testid="ask">
         <span className="s0" style={{ color: task.reason.fg, background: task.reason.bg }}>
-          {task.reason.label}
+          {withClock(task.reason.label)}
         </span>
         <button
           type="button"
@@ -414,7 +414,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
   } else if (task.reason) {
     pieces.push(
       <span key="reason" className="chip" style={{ color: task.reason.fg, background: task.reason.bg }}>
-        {task.reason.label}
+        {withClock(task.reason.label)}
       </span>,
     );
   }
