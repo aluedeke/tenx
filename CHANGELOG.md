@@ -5,6 +5,19 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.51.0] - 2026-12-02
+
+### Added
+
+- **web:** Reload an open page when tenx web runs a new build (#81)
+- **schedule:** Approve schedules in tenx web, run only what was approved (#83)
+
+### Fixed
+
+- **web:** Stop typed keys waiting up to a second on a process check (#84)
+
+[0.51.0]: https://github.com/aluedeke/tenx/compare/v0.50.0...v0.51.0
+
 ## [0.50.0] - 2026-11-27
 
 ### Added
