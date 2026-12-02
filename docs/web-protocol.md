@@ -63,7 +63,24 @@ Two frame kinds:
 ### Server → browser
 
 ```jsonc
-{ "type": "hello", "session": "3f9a…", "host": "mbal", "version": "0.2.0" }
+{ "type": "hello", "session": "3f9a…", "host": "mbal", "version": "0.2.0", "build": "5c1e0a9b3f27d864" }
+// `build` names the page the server embeds: a digest of every embedded
+// file's path and content (tenx_core::web::build_id), not the version, since
+// a test build (`make install`) has the release's version. web/next.config.mjs
+// names the Next build after the source, so building the same code twice
+// gives the same id. Every HTML page the server sends carries the same id as
+// `<meta name="tenx-build" content="…">` (tenx_core::web::with_build_meta):
+// that is the page's own build (from an older server, the first `hello`'s
+// stands in). When a `hello` names another (the page was fetched before
+// `tenx web` restarted with a new build), the page is old code and reloads
+// itself once it is quiet and connected: no form, secrets form or paste box open, no page
+// shown over the terminal by the iOS app, no field it types into holding
+// text, no recording or reading playing, a first view received on the new
+// socket, and nothing typed, tapped, scrolled or sent as input for 3 s
+// (web/src/lib/reload.ts). Hidden and backup files (`.DS_Store`, `x~`) don't
+// count toward the id. Only content-named files are cached for good
+// (tenx_core::web::immutable_asset): not the build's `_next/static/<id>/*Manifest.js`. A reload drops `?task=` from the address.
+// Servers before `build` send none, and their pages never reload.
 
 // The whole column, whenever it changes (after every key/click, and when the
 // refresh — 500 ms statuses, 2 s windows — changes what it would show).

@@ -355,6 +355,17 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ denied, released, skipped: [] }));
     return;
   }
+  // A restart of `tenx web`, for one page only: closes the socket of session
+  // `?session=`, which then connects again and, as with `tenx web`'s grace
+  // period, gets its session back as it was (the reload test).
+  if (url.pathname === '/mock/drop') {
+    const id = url.searchParams.get('session');
+    const ws = sockets.get(id);
+    if (ws) dropped.set(id, ws.mockState);
+    ws?.close();
+    res.writeHead(ws ? 200 : 404).end();
+    return;
+  }
   if (req.method === 'POST' && url.pathname === '/schedules/answer') {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -399,7 +410,12 @@ const server = createServer(async (req, res) => {
     }
   }
   res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' });
-  res.end(await readFile(file));
+  if (extname(file) !== '.html') return res.end(await readFile(file));
+  // As `tenx web` does, the page names its build: `mockpage=<id>` (a page
+  // fetched just before a restart), else `mockbuild`, else `mock`.
+  const cookie = (name) => (req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).find(([k]) => k === name)?.[1];
+  const build = cookie('mockpage') ?? cookie('mockbuild') ?? 'mock';
+  res.end((await readFile(file, 'utf8')).replace('<head>', `<head><meta name="tenx-build" content="${build}"/>`));
 });
 
 // Two socket paths on one server: `ws` answers a path it doesn't own with
@@ -439,9 +455,18 @@ speech.on('connection', (ws, req) => {
   });
 });
 let sessions = 0;
+/** Each open socket by its session id, for `/mock/drop`. */
+const sockets = new Map();
+/** The column state of each session `/mock/drop` closed, for the socket
+ * that asks for it again. */
+const dropped = new Map();
 wss.on('connection', (ws, req) => {
-  let jobIds = 0;
-  const st = { sel: 1, focus: 'list', filter: '', current: 'acme/fix-login-timeout', mode: 'list', buffer: '', ack: 0 };
+  const asked = new URL(req.url, 'http://x').searchParams.get('session');
+  const resumed = asked ? dropped.get(asked) : undefined;
+  if (resumed) dropped.delete(asked);
+  const st = resumed ?? { sel: 1, focus: 'list', filter: '', current: 'acme/fix-login-timeout', mode: 'list', buffer: '', ack: 0, jobIds: 0 };
+  st.ack = 0;
+  ws.mockState = st;
   // Test knobs, as cookies on the socket's request: `mocklag=<ms>` delays
   // every view (a slow connection); `mockskip=1` makes j move two rows, so a
   // prediction of one has to be corrected.
@@ -456,7 +481,12 @@ wss.on('connection', (ws, req) => {
     else json(msg);
   };
   if (st.approveSlot) approvalPushers[st.approveSlot] = push;
-  json({ type: 'hello', session: `mock${++sessions}`, host: 'mock', version: '0.0.0' });
+  // `mockbuild=<id>`: the build of the page this server embeds (default
+  // `mock`); a page that loaded with another reloads itself.
+  const session = resumed ? asked : `mock${++sessions}`;
+  sockets.set(session, ws);
+  ws.on('close', () => sockets.delete(session));
+  json({ type: 'hello', session, host: 'mock', version: '0.0.0', build: cookie('mockbuild') ?? 'mock' });
   ws.send(Buffer.from(SCREEN));
   push();
   ws.on('message', (data, binary) => {
@@ -564,7 +594,7 @@ wss.on('connection', (ws, req) => {
   });
   // A job, as tenx's column runs one: it reports progress, then lands.
   function startJob(title, done) {
-    const job = { id: ++jobIds, title, counter: '1/2 api', fraction: 0 };
+    const job = { id: ++st.jobIds, title, counter: '1/2 api', fraction: 0 };
     st.jobs = [...(st.jobs ?? []), job];
     const tick = setInterval(() => {
       job.fraction = Math.min(1, job.fraction + 0.2);

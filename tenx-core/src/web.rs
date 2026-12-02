@@ -327,6 +327,60 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The page's build id, sent in the socket's `hello`: a page that loaded with
+/// one id and later hears another runs old code and reloads itself.
+///
+/// It is a digest of the embedded page — every file's path and content hash —
+/// not the version: a test build (`make install`) carries the release's
+/// version but may carry another page. A build that changed only the binary
+/// keeps the id, and no open page reloads for nothing. The order the files
+/// come in doesn't matter, and hidden and backup files don't count.
+pub fn build_id<'a>(files: impl IntoIterator<Item = (&'a str, [u8; 32])>) -> String {
+    use sha2::{Digest, Sha256};
+    // A hidden or backup file (`.DS_Store`, `sw.js~`, copied from `public/`)
+    // is no part of the page — the rule web/next.config.mjs's build name
+    // follows too.
+    let hidden = |path: &str| path.rsplit('/').next().is_some_and(|name| name.starts_with('.') || name.ends_with('~'));
+    let mut files: Vec<_> = files.into_iter().filter(|(path, _)| !hidden(path)).collect();
+    files.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut digest = Sha256::new();
+    for (path, hash) in files {
+        // The length first, so no two lists of paths run together the same.
+        digest.update((path.len() as u64).to_le_bytes());
+        digest.update(path.as_bytes());
+        digest.update(hash);
+    }
+    hex(&digest.finalize()[..8])
+}
+
+/// An HTML page as served: `<meta name="tenx-build" content="<id>">` right
+/// after `<head>`, so the page knows the build it was loaded from — and not
+/// merely the first one a socket names, which may be a server that restarted
+/// after the page was fetched. A page without `<head>` is left as it is.
+pub fn with_build_meta(html: &[u8], id: &str) -> Vec<u8> {
+    const HEAD: &[u8] = b"<head>";
+    let Some(at) = html.windows(HEAD.len()).position(|w| w == HEAD) else {
+        return html.to_vec();
+    };
+    let at = at + HEAD.len();
+    let meta = format!(r#"<meta name="tenx-build" content="{id}"/>"#);
+    let mut out = Vec::with_capacity(html.len() + meta.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(meta.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
+}
+
+/// Whether a file of the page may be cached for good: Next's files under
+/// `_next/static/` are named after their content — all but the build's
+/// manifests (`<build id>/_buildManifest.js`, `_ssgManifest.js`, …), which
+/// keep their name for as long as the source does (web/next.config.mjs),
+/// while a build of the same source elsewhere may still write them
+/// differently.
+pub fn immutable_asset(path: &str) -> bool {
+    path.starts_with("_next/static/") && !path.ends_with("Manifest.js")
+}
+
 /// The largest recording `/transcribe` takes: some 13 minutes of the page's
 /// 16 kHz WAV.
 pub const STT_MAX_BYTES: usize = 25 * 1024 * 1024;
@@ -576,5 +630,46 @@ mod tests {
         assert_eq!(stt_text(r#"{"text":" Fix the login timeout.\n"}"#), Ok("Fix the login timeout.".into()));
         assert_eq!(stt_text(r#"{"error":"failed to read audio"}"#), Err("failed to read audio".into()));
         assert!(stt_text("<html>").unwrap_err().starts_with("not JSON"));
+    }
+
+    #[test]
+    fn build_id_follows_the_page_and_ignores_the_order() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let id = build_id([("index.html", a), ("sw.js", b)]);
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        // Same files in another order: the same build.
+        assert_eq!(build_id([("sw.js", b), ("index.html", a)]), id);
+        // A file's content changed, a file was added, or one renamed: another build.
+        assert_ne!(build_id([("index.html", b), ("sw.js", b)]), id);
+        assert_ne!(build_id([("index.html", a), ("sw.js", b), ("x.js", a)]), id);
+        assert_ne!(build_id([("index.htm", a), ("sw.js", b)]), id);
+        // Paths can't run together: "ab" + "c" is not "a" + "bc".
+        assert_ne!(build_id([("ab", a), ("c", a)]), build_id([("a", a), ("bc", a)]));
+        // A hidden file is no part of the page.
+        assert_eq!(build_id([("index.html", a), ("sw.js", b), (".DS_Store", a), ("icons/.DS_Store", b), ("sw.js~", a)]), id);
+        // No page at all still has an id.
+        assert_eq!(build_id(std::iter::empty()).len(), 16);
+    }
+
+    #[test]
+    fn build_meta_goes_first_in_the_head() {
+        assert_eq!(
+            with_build_meta(b"<!DOCTYPE html><html><head><title>t</title></head></html>", "ab12"),
+            br#"<!DOCTYPE html><html><head><meta name="tenx-build" content="ab12"/><title>t</title></head></html>"#
+        );
+        assert_eq!(with_build_meta(b"<p>no head</p>", "ab12"), b"<p>no head</p>");
+    }
+
+    #[test]
+    fn only_content_named_files_are_cached_for_good() {
+        assert!(immutable_asset("_next/static/chunks/0cz1d0mv5g_q7.js"));
+        assert!(immutable_asset("_next/static/media/font.4a1b.woff2"));
+        assert!(immutable_asset("_next/static/css/2f3a.css"));
+        assert!(!immutable_asset("_next/static/5df66dbae54534904071/_buildManifest.js"));
+        assert!(!immutable_asset("_next/static/5df66dbae54534904071/_ssgManifest.js"));
+        assert!(!immutable_asset("index.html"));
+        assert!(!immutable_asset("sw.js"));
     }
 }

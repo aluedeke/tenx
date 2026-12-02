@@ -2252,3 +2252,89 @@ test('a character that is emoji only on request is drawn as text, one cell wide'
   expect(widths[1]).toBe(1);
   expect(widths[2]).toBeGreaterThan(1.5);
 });
+
+/** A restart of `tenx web` with page build `build`: the mock's next `hello`
+ * names it, and this page's socket is dropped, so it connects again. */
+async function restartWithBuild(page: import('@playwright/test').Page, build: string) {
+  await page.context().addCookies([{ name: 'mockbuild', value: build, url: 'http://127.0.0.1:7071' }]);
+  const session = await page.evaluate(() => localStorage.getItem('tenx-web-session'));
+  const res = await page.request.get(`/mock/drop?session=${session}`);
+  expect(res.ok()).toBe(true);
+}
+
+/** Counts the `hello`s the page's sockets received, across reloads. Call
+ * before `goto`. */
+function hellos(page: import('@playwright/test').Page): () => number {
+  let n = 0;
+  page.on('websocket', (ws) =>
+    ws.on('framereceived', (f) => {
+      if (typeof f.payload === 'string' && f.payload.startsWith('{"type":"hello"')) n += 1;
+    }),
+  );
+  return () => n;
+}
+
+/** Marks the page, so a reload shows as the mark gone. */
+const mark = (page: import('@playwright/test').Page) => page.evaluate(() => ((window as unknown as { tenxOld: boolean }).tenxOld = true));
+const marked = (page: import('@playwright/test').Page) => page.evaluate(() => (window as unknown as { tenxOld?: boolean }).tenxOld === true);
+
+test('a new build of tenx web reloads the page; the same build does not', async ({ page }) => {
+  const hello = hellos(page);
+  await page.goto('/');
+  await expect.poll(hello).toBe(1);
+  await mark(page);
+
+  // A restart with the same build: the page connects again and stays.
+  await restartWithBuild(page, 'mock');
+  await expect.poll(hello).toBe(2);
+  await page.waitForTimeout(4000);
+  expect(await marked(page)).toBe(true);
+
+  // A new build: the page loads it, once quiet, and stays on it.
+  const loaded = page.waitForEvent('load', { timeout: 15_000 });
+  await restartWithBuild(page, 'next');
+  await loaded;
+  expect(await marked(page)).toBe(false);
+  await expect.poll(hello).toBe(4);
+  await mark(page);
+  await page.waitForTimeout(4000);
+  expect(await marked(page)).toBe(true);
+});
+
+test('a page fetched just before a restart reloads on its first hello', async ({ page }) => {
+  // The HTML came from the old build; the socket already reaches the new one.
+  const url = 'http://127.0.0.1:7071';
+  await page.context().addCookies([
+    { name: 'mockpage', value: 'old', url },
+    { name: 'mockbuild', value: 'next', url },
+  ]);
+  let loads = 0;
+  page.on('load', () => (loads += 1));
+  await page.goto('/');
+  await page.context().clearCookies({ name: 'mockpage' });
+  await expect.poll(() => loads, { timeout: 15_000 }).toBe(2);
+  expect(await page.locator('meta[name="tenx-build"]').getAttribute('content')).toBe('next');
+});
+
+test('a new build waits for an open form to close', async ({ page, isMobile }) => {
+  const hello = hellos(page);
+  await page.goto('/');
+  if (isMobile) await page.getByTestId('toggle').tap();
+  await (isMobile ? page.getByTestId('add').tap() : page.getByTestId('add').click());
+  await (isMobile ? newTaskItem(page).tap() : newTaskItem(page).click());
+  const buttons = page.locator('.wf').getByTestId('form-buttons');
+  await expect(buttons.getByRole('button', { name: /create task/i })).toBeVisible();
+  await mark(page);
+
+  await restartWithBuild(page, 'next');
+  await expect.poll(hello).toBe(2);
+  await page.waitForTimeout(4500);
+  expect(await marked(page), 'no reload while the form is open').toBe(true);
+  await expect(buttons).toBeVisible();
+
+  const loaded = page.waitForEvent('load', { timeout: 15_000 });
+  const cancel = buttons.getByRole('button', { name: /cancel/i });
+  await (isMobile ? cancel.tap() : cancel.click());
+  await loaded;
+  expect(await marked(page)).toBe(false);
+});

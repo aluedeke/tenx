@@ -337,7 +337,9 @@ export interface Footer {
 // ── Messages ────────────────────────────────────────────────────────────────
 
 export type ServerMessage =
-  | { type: 'hello'; session: string; host: string; version: string }
+  /** `build`: the id of the page the server embeds (lib/reload); missing
+   * from servers before it. */
+  | { type: 'hello'; session: string; host: string; version: string; build?: string }
   /** `ack`: the highest input `seq` this view reflects (0: none). */
   | { type: 'view'; ack?: number; view: ColumnView }
   /** What changed since the last view or patch (lib/viewpatch); only to a

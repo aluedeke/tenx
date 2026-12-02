@@ -10,6 +10,9 @@ export type Status = 'connecting' | 'open' | 'reconnecting';
 const SESSION_KEY = 'tenx-web-session';
 const BACKOFF_MS = [250, 500, 1000, 2000, 4000, 8000];
 
+/** The messages a person's action sends (`Connection.lastUserInput`). */
+const USER_INPUT = new Set<ClientMessage['type']>(['key', 'click', 'action', 'form']);
+
 export interface Handlers {
   message(msg: ServerMessage): void;
   output(bytes: Uint8Array): void;
@@ -89,9 +92,16 @@ export class Connection {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /** When the user last sent the server something: a key, a click, a form
+   * edit or terminal input — by whatever route it came (the iOS app's
+   * native key bar too), not the page's own messages (resize, log, …).
+   * A reload waits for quiet (lib/reload). */
+  lastUserInput = 0;
+
   /** Whether it went out (the socket was open). */
   send(msg: ClientMessage): boolean {
     if (!this.isOpen) return false;
+    if (USER_INPUT.has(msg.type)) this.lastUserInput = Date.now();
     this.ws!.send(JSON.stringify(msg));
     return true;
   }
@@ -99,6 +109,7 @@ export class Connection {
   /** Keyboard input for the terminal. */
   input(data: string | Uint8Array) {
     if (!this.isOpen) return;
+    this.lastUserInput = Date.now();
     this.ws!.send(typeof data === 'string' ? this.encoder.encode(data) : data);
   }
 
