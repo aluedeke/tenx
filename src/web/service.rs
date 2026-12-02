@@ -232,18 +232,29 @@ pub fn restart() -> Result<()> {
         // on the same reload.
         let want = homebrew_program().map(|p| p.to_string_lossy().into_owned());
         let plan = service::restart_plan(&text, want.as_deref(), loaded_in(&service::old_launchd_domain(uid()))?);
-        if let Some(new) = &plan.rewrite {
+        if want.as_deref().is_some_and(|w| service::launchd_program(&text).is_some_and(|have| have != w)) && plan.repoint.is_none() {
+            bail!("{}: can't find its program to replace (ProgramArguments)", path.display());
+        }
+        if plan.reloads() {
+            let new = plan.rewrite.as_deref().unwrap_or(&text);
+            let had_loader = loader_path()?.exists();
             write(&path, new)?;
             write_loader(&path)?;
             if let Err(e) = reload_plist(&path) {
-                // Don't leave it stopped: the file as it was, loaded where it
-                // ran before (a plain restart there, if it still runs).
+                // Don't leave it stopped: the file as it was, loaded again in
+                // the domain that takes it, unless it still runs somewhere.
                 write(&path, &text)?;
-                let old = service::old_launchd_domain(uid());
-                if plan.moved && !loaded_in(&old)? && !loaded_in(&domain())? {
-                    let _ = run(Command::new("launchctl").args(["bootstrap", &old]).arg(&path));
+                if !had_loader && !service::says_background(&text) {
+                    let _ = std::fs::remove_file(loader_path()?);
                 }
-                return Err(e.context("tenx web service restart: left as it was"));
+                let back = if service::says_background(&text) { domain() } else { service::old_launchd_domain(uid()) };
+                let anywhere = loaded_in(&domain()).unwrap_or(false) || loaded_in(&service::old_launchd_domain(uid())).unwrap_or(false);
+                if !anywhere {
+                    if let Err(again) = check(Command::new("launchctl").args(["bootstrap", &back]).arg(&path)) {
+                        return Err(e.context(format!("tenx web service restart failed, and loading it again in {back} too: {again}")));
+                    }
+                }
+                return Err(e.context("tenx web service restart failed; the service was put back as it was"));
             }
             if plan.moved {
                 println!("moved tenx web to launchd's user domain (the screen login's ends with a logout or a WindowServer crash)");
@@ -279,7 +290,8 @@ pub fn uninstall() -> Result<()> {
         let path = plist_path()?;
         // The files go even when an unload fails, or the loader would load
         // the service again at the next login; the failure is reported last.
-        let unloaded = unload_from(&service::old_launchd_domain(uid())).and_then(|()| unload_from(&domain()));
+        let old = unload_from(&service::old_launchd_domain(uid()));
+        let unloaded = unload_from(&domain()).and(old);
         // The loader ran at login and is done; take it out of the screen
         // login's domain with its file (fails harmlessly when it isn't there).
         let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LOADER_LABEL}", service::old_launchd_domain(uid()))]));
