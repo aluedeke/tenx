@@ -303,6 +303,8 @@ const SHIPPED_SKILLS: &[u64] = &[
     0xfca25ee604940d9d, // portable tenx: an agent runs only a schedule that is on
     0x3444caaf09a666ce, // tenx: don't edit a schedule's file, it stops until approved
     0xe21f809e2287f52f, // portable tenx: don't edit a schedule's file, it stops until approved
+    0xe7cc667742ae571c, // tenx: ask from your own task, check the answer with schedule list
+    0x740c5176faa9f827, // portable tenx: ask from your own task, check the answer with schedule list
 
 ];
 
