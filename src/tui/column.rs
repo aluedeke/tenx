@@ -481,6 +481,9 @@ pub(crate) struct Column {
     /// isn't. Not handled inside `Column` itself because only `run_loop` has
     /// the `Terminal` handle needed to leave and re-enter raw mode.
     pending_unlock: Option<(usize, String)>,
+    /// A schedule's approval form to open (`u` on a row whose agent asked,
+    /// in `tenx web`): the page draws the form, so the column only names it.
+    pending_review: Option<String>,
 
     // Mouse support (list view only; the modal forms stay keyboard-only).
     // `list_state` persists the scroll offset so a click's row maps to a list
@@ -667,6 +670,11 @@ impl Column {
         self.pending_unlock.take()
     }
 
+    /// The schedule whose approval form `u` asked for (`<ws>/<name>`).
+    pub(crate) fn take_review(&mut self) -> Option<String> {
+        self.pending_review.take()
+    }
+
     /// The task a `take_unlock` names, looked up now.
     pub(crate) fn unlock_task(&self, ws_idx: usize, slug: &str) -> Option<workspace::Task> {
         self.workspaces.get(ws_idx)?.find_task(slug).ok()
@@ -725,6 +733,7 @@ impl Column {
             last_frame: None,
             mode: Mode::List,
             pending_unlock: None,
+            pending_review: None,
             list_state: ListState::default(),
             line_to_pos: Vec::new(),
             line_to_sub: Vec::new(),
@@ -3318,11 +3327,15 @@ impl Column {
         if r.secrets_pending.is_empty() && r.secrets_pending_set.is_empty() {
             // `u` reviews whatever the task asks for. A schedule has no form
             // in the terminal (`tenx web` opens its own on `u`): say how.
-            self.status_msg = Some(match r.asks.first() {
-                Some(ask) if !self.draws_tabs() => format!("A turns schedule '{}' on, D leaves it off", ask.title),
-                Some(_) => "review the schedule in its form".into(),
-                None => "nothing to review for this task".into(),
-            });
+            match r.asks.first() {
+                Some(ask) if !self.draws_tabs() => {
+                    self.status_msg = Some(format!("A turns schedule '{}' on, D leaves it off", ask.title));
+                }
+                // `tenx web`: the page opens its form. The column asks for it
+                // itself, so it works whatever the page thinks is selected.
+                Some(ask) => self.pending_review = Some(ask.id.clone()),
+                None => self.status_msg = Some("nothing to review for this task".into()),
+            }
             return;
         }
         self.pending_unlock = Some((r.ws_idx, r.slug.clone()));
@@ -4884,6 +4897,10 @@ mod tests {
         c.session = "tenx-web-1".into();
         c.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)).unwrap();
         assert_eq!(c.status_msg.as_deref(), Some("u reviews the schedule"));
+        // and `u` asks the page for that schedule's form.
+        c.handle_key(key('u')).unwrap();
+        assert_eq!(c.take_review().as_deref(), Some("acme/nightly"));
+        assert!(c.pending_unlock.is_none());
     }
 
     #[test]

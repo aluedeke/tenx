@@ -111,6 +111,13 @@ Two frame kinds:
 // popup instead; a web page can paste into a form, not into a terminal.
 { "type": "unlock", "task": "tenx/cloud-tasks" }
 
+// The column asked to review a schedule a task's agent asked to turn on
+// (`u` on that task's row): the page opens its approval form for that
+// schedule, `<workspace>/<name>` as in `view.approvals`. The page also opens
+// it on `u` by itself when it sees the row selected; this message makes it
+// work when it doesn't (a selection the page hasn't been told yet).
+{ "type": "review", "id": "acme/nightly-deps" }
+
 // Show this task (a row id): `tenx_focus_task` from the voice assistant
 // talking in this page (`/mcp` with this page's `tenx-session`). The page
 // opens it as a notification's tap does — `click` + `open` — so the

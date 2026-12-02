@@ -394,6 +394,9 @@ export function App() {
               setFocus('terminal');
             }
             break;
+          case 'review':
+            openApprovalForm(msg.id);
+            break;
           case 'unlock':
             // The column's `u`: the page's own form, in the column's place.
             setApproveId(null);
