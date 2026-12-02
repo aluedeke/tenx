@@ -12,27 +12,28 @@
 //!   `tenx_core::apns::TOKEN_REUSE_SECS`: APNs refuses a sender that signs a
 //!   new one every few minutes, and every `tenx notify` is a new process.
 //! - Sent with the system `curl` over HTTP/2; a token APNs calls unknown or
-//!   unregistered is forgotten (`tenx_core::apns::delivery`).
+//!   unregistered is forgotten, a bad one first tried at the other
+//!   environment (`tenx_core::apns::next`).
+//! - Every sign-up, refusal, move and removal is a line in `web.log`
+//!   (`log`), whichever process sent: `tenx notify` sends too, and its
+//!   stderr is an agent's shell. A device is named by the first 8
+//!   characters of its token, never the whole token.
 
 use super::{write_private, Message};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::SystemTime;
 use tenx_core::apns::{self, Env};
-use tenx_core::webpush::Delivery;
 
 /// How long APNs keeps a notification for a device that is offline.
 const EXPIRY_SECS: u64 = 4 * 3600;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct Device {
-    pub(crate) token: String,
-    pub(crate) env: Env,
-}
+pub(crate) use tenx_core::apns::Device;
 
 /// `apns.json`: which key, whose team, which app.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,7 +54,27 @@ struct SavedToken {
 
 pub(crate) struct Apns {
     dir: PathBuf,
-    lock: Mutex<()>,
+    /// Sign-ups this process logged already, by token and the environment
+    /// the app reported: the page posts one again on every load, and one
+    /// line per device, environment and run is enough.
+    logged: Mutex<std::collections::HashSet<(String, Env)>>,
+    /// Write log lines to stderr as well: not when stderr is `web.log`
+    /// itself (`tenx web` under its service), and not for `tenx notify` in
+    /// an agent's shell (`quiet`).
+    echo: bool,
+}
+
+/// Whether this process's stderr is the file at `path` — `tenx web` under
+/// its service, whose stderr is `web.log`.
+fn stderr_is(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = std::fs::metadata(path) else { return false };
+    // SAFETY: fstat only fills in the struct it is given.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(2, &mut st) } != 0 {
+        return false;
+    }
+    st.st_dev as u64 == file.dev() && st.st_ino as u64 == file.ino()
 }
 
 fn now_secs() -> u64 {
@@ -62,7 +83,16 @@ fn now_secs() -> u64 {
 
 impl Apns {
     pub(crate) fn new(dir: PathBuf) -> Apns {
-        Apns { dir, lock: Mutex::new(()) }
+        let echo = !stderr_is(&dir.join(super::LOG_FILE));
+        Apns { dir, logged: Mutex::default(), echo }
+    }
+
+    /// Log to `web.log` only, unless stderr is a terminal: for `tenx notify`,
+    /// whose stderr is usually an agent's shell, where a device's refusal is
+    /// noise the agent can't act on.
+    pub(crate) fn quiet(&mut self) {
+        use std::io::IsTerminal;
+        self.echo = self.echo && std::io::stderr().is_terminal();
     }
 
     fn devices_path(&self) -> PathBuf {
@@ -71,6 +101,34 @@ impl Apns {
 
     fn token_path(&self) -> PathBuf {
         self.dir.join("apns-token.json")
+    }
+
+    /// A line in `web.log`, the file `tenx web`'s service writes its output
+    /// to, with the time — and on stderr too, unless stderr is that file
+    /// (`tenx web` under its service), so it is never written twice.
+    fn log(&self, line: &str) {
+        let stamped = format!("{} tenx apns: {line}\n", tenx_core::mcppush::rfc3339(SystemTime::now()));
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.dir.join(super::LOG_FILE))
+            .and_then(|mut f| f.write_all(stamped.as_bytes()));
+        if written.is_err() || self.echo {
+            eprint!("{stamped}");
+        }
+    }
+
+    /// A device that is gone: its next sign-up is logged again.
+    fn forget_logged(&self, token: &str) {
+        self.logged.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _)| t != token);
+    }
+
+    /// `apns-devices.json` is written by `tenx web` and by every `tenx
+    /// notify`: an `flock(2)` across processes around each read-and-write.
+    fn lock(&self) -> Result<crate::git::RepoLock> {
+        std::fs::create_dir_all(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
+        crate::git::lock_file(&self.dir.join("apns-devices.lock"))
     }
 
     /// The key and its config, when `tenx web apns-key` put them in place.
@@ -88,20 +146,43 @@ impl Apns {
         write_private(&self.devices_path(), &serde_json::to_string_pretty(devices)?)
     }
 
+    /// Save a device the app signed up. A token already saved keeps the
+    /// environment it is saved with: a token belongs to one environment for
+    /// good, and the saved one may be what a send learned against the app's
+    /// guess (`tenx_core::apns::Next::Sent`), which the page posts again on
+    /// every load. Logged when new, and once per process for a repeat.
     pub(crate) fn subscribe(&self, device: Device) -> Result<()> {
         anyhow::ensure!(apns::valid_device_token(&device.token), "not an APNs device token");
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock()?;
         let mut devices = self.devices();
-        devices.retain(|d| d.token != device.token);
+        let first = self.logged.lock().unwrap_or_else(|e| e.into_inner()).insert((device.token.clone(), device.env));
+        if let Some(saved) = devices.iter().find(|d| d.token == device.token) {
+            if first {
+                let says = if saved.env == device.env { String::new() } else { format!(", says {}", device.env.name()) };
+                self.log(&format!("{} signed up again{says}; already saved, {} device(s)", apns::describe(&saved.token, saved.env), devices.len()));
+            }
+            return Ok(());
+        }
+        let name = apns::describe(&device.token, device.env);
         devices.push(device);
-        self.write_devices(&devices)
+        let written = self.write_devices(&devices);
+        let outcome = match &written {
+            Ok(()) => format!("{} device(s) now", devices.len()),
+            Err(e) => format!("not saved: {e:#}"),
+        };
+        self.log(&format!("{name} signed up; {outcome}"));
+        written
     }
 
     pub(crate) fn unsubscribe(&self, token: &str) -> Result<()> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock()?;
         let mut devices = self.devices();
+        let Some(env) = devices.iter().find(|d| d.token == token).map(|d| d.env) else { return Ok(()) };
         devices.retain(|d| d.token != token);
-        self.write_devices(&devices)
+        self.forget_logged(token);
+        let written = self.write_devices(&devices);
+        self.log(&format!("{} signed off; {} device(s) left", apns::describe(token, env), devices.len()));
+        written
     }
 
     /// Send `msg` to every device; forget the ones APNs says are gone. No
@@ -112,32 +193,70 @@ impl Apns {
             return (0, 0);
         }
         let Some((config, key)) = self.configured() else {
-            eprintln!("tenx: {} iOS device(s) signed up, but no APNs key — run `tenx web apns-key <AuthKey_….p8>`", devices.len());
+            self.log(&format!("{} iOS device(s) signed up, but no APNs key — run `tenx web apns-key <AuthKey_….p8>`", devices.len()));
             return (0, devices.len());
         };
         let jwt = match self.provider_token(&config, &key) {
             Ok(jwt) => jwt,
             Err(e) => {
-                eprintln!("tenx: APNs provider token: {e:#}");
+                self.log(&format!("provider token: {e:#}"));
                 return (0, devices.len());
             }
         };
         let payload = apns::payload(&msg.title, &msg.body, &msg.tag, &msg.url);
         let mut sent = 0;
         let mut gone = Vec::new();
+        let mut moved = Vec::new();
         for device in &devices {
-            match self.send(&config, &jwt, device, &msg.tag, &payload) {
-                Ok(Delivery::Sent) => sent += 1,
-                Ok(Delivery::Gone) => gone.push(device.token.clone()),
-                Ok(Delivery::Failed) => {}
-                Err(e) => eprintln!("tenx: APNs: {e:#}"),
+            let mut env = device.env;
+            loop {
+                let (status, body) = match self.send(&config, &jwt, &device.token, env, &msg.tag, &payload) {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        self.log(&format!("{}: {e:#}", apns::describe(&device.token, env)));
+                        break;
+                    }
+                };
+                if apns::provider_token_refused(device.env, env, status) {
+                    let _ = std::fs::remove_file(self.token_path());
+                }
+                let name = apns::describe(&device.token, env);
+                let reason = apns::reason(&body);
+                let answer = apns::describe_answer(status, &reason);
+                match apns::next(device.env, env, status, &reason) {
+                    apns::Next::Sent { moved: false } => sent += 1,
+                    apns::Next::Sent { moved: true } => {
+                        sent += 1;
+                        self.log(&format!("{name} took it: the token is {}'s, not {}'s; saved so", env.name(), device.env.name()));
+                        moved.push((device.clone(), env));
+                    }
+                    apns::Next::Retry(other) => {
+                        self.log(&format!("{name} refused: {answer}; trying {}", other.name()));
+                        env = other;
+                        continue;
+                    }
+                    apns::Next::Remove => {
+                        self.log(&format!("{name} refused: {answer}; removed"));
+                        self.forget_logged(&device.token);
+                        gone.push(device.clone());
+                    }
+                    apns::Next::Keep => self.log(&format!("{name} not delivered: {answer}; kept")),
+                }
+                break;
             }
         }
-        if !gone.is_empty() {
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut devices = self.devices();
-            devices.retain(|d| !gone.contains(&d.token));
-            let _ = self.write_devices(&devices);
+        if !gone.is_empty() || !moved.is_empty() {
+            // Read again: a device may have signed up while this sent.
+            let written = self.lock().and_then(|_lock| {
+                let mut devices = self.devices();
+                apns::settle(&mut devices, &gone, &moved);
+                self.write_devices(&devices).map(|()| devices.len())
+            });
+            match written {
+                Ok(left) if !gone.is_empty() => self.log(&format!("{left} device(s) left")),
+                Ok(_) => {}
+                Err(e) => self.log(&format!("could not save the devices: {e:#}")),
+            }
         }
         (sent, devices.len())
     }
@@ -157,8 +276,9 @@ impl Apns {
         Ok(jwt)
     }
 
-    fn send(&self, config: &Config, jwt: &str, device: &Device, tag: &str, payload: &str) -> Result<Delivery> {
-        let url = format!("{}/3/device/{}", device.env.host(), device.token);
+    /// One send to `token` at `env`: APNs' HTTP status and body.
+    fn send(&self, config: &Config, jwt: &str, token: &str, env: Env, tag: &str, payload: &str) -> Result<(u16, String)> {
+        let url = format!("{}/3/device/{token}", env.host());
         let mut cmd = Command::new("curl");
         cmd.args(["-sS", "--http2", "--max-time", "15", "-w", "\n%{http_code}", "-X", "POST"])
             .args(["-H", &format!("authorization: bearer {jwt}")])
@@ -182,17 +302,9 @@ impl Apns {
         let (body, status) = text.rsplit_once('\n').unwrap_or(("", &text));
         let status: u16 = status.trim().parse().unwrap_or(0);
         if status == 0 {
-            bail!("no answer from {}: {}", device.env.host(), String::from_utf8_lossy(&out.stderr).trim());
+            bail!("no answer from {}: {}", env.host(), String::from_utf8_lossy(&out.stderr).trim());
         }
-        if status == 403 {
-            // An expired or refused provider token: sign a new one next time.
-            let _ = std::fs::remove_file(self.token_path());
-        }
-        let delivery = apns::delivery(status, body);
-        if delivery == Delivery::Failed {
-            eprintln!("tenx: APNs answered {status} {}", body.trim());
-        }
-        Ok(delivery)
+        Ok((status, body.trim().to_string()))
     }
 }
 

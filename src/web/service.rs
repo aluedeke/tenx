@@ -23,7 +23,7 @@ fn home() -> Result<PathBuf> {
 }
 
 fn log_path() -> Result<PathBuf> {
-    Ok(home()?.join(".config").join("tenx").join("web.log"))
+    Ok(home()?.join(".config").join("tenx").join(crate::push::LOG_FILE))
 }
 
 fn plist_path() -> Result<PathBuf> {

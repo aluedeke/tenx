@@ -25,10 +25,32 @@ pub const DEFAULT_TEAM: &str = "RUJR5DY35F";
 /// process, so the token is kept on disk and reused for 40 minutes.
 pub const TOKEN_REUSE_SECS: u64 = 40 * 60;
 
+/// A signed-up iOS device: its token and the APNs environment it is sent
+/// at (`apns-devices.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub token: String,
+    pub env: Env,
+}
+
+/// The devices after a send, applied to a fresh read of the file: the ones
+/// APNs refused for good (`gone`) removed, the ones that took the
+/// notification at the other environment (`moved`) saved with it. Matched
+/// by token *and* environment, as they were when sent: a device that signed
+/// up again while the send went on is its new sign-up, and stays as it is.
+pub fn settle(devices: &mut Vec<Device>, gone: &[Device], moved: &[(Device, Env)]) {
+    devices.retain(|d| !gone.contains(d));
+    for d in devices.iter_mut() {
+        if let Some((_, env)) = moved.iter().find(|(was, _)| was == d) {
+            d.env = *env;
+        }
+    }
+}
+
 /// Which APNs a device token belongs to: an app Xcode built and ran
 /// (`development`, the sandbox) or one from TestFlight or the App Store.
 /// A token is only valid at the server of its own environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Env {
     Sandbox,
@@ -40,6 +62,21 @@ impl Env {
         match self {
             Env::Sandbox => "https://api.sandbox.push.apple.com",
             Env::Production => "https://api.push.apple.com",
+        }
+    }
+
+    /// The other APNs: where a token APNs calls bad may belong after all.
+    pub fn other(self) -> Env {
+        match self {
+            Env::Sandbox => Env::Production,
+            Env::Production => Env::Sandbox,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Env::Sandbox => "sandbox",
+            Env::Production => "production",
         }
     }
 }
@@ -103,20 +140,91 @@ pub fn collapse_id(tag: &str) -> Option<&str> {
     (!tag.is_empty() && tag.len() <= 64).then_some(tag)
 }
 
-/// What APNs' answer means for the device token: its HTTP status and the
-/// `reason` of its JSON body.
-pub fn delivery(status: u16, body: &str) -> Delivery {
-    let reason = serde_json::from_str::<serde_json::Value>(body)
+/// The `reason` of APNs' JSON answer (`{"reason":"BadDeviceToken"}`), or
+/// empty when there is none (a 200 has no body).
+pub fn reason(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// What APNs' answer means for the device token: its HTTP status and the
+/// `reason` of its JSON body (`reason`).
+pub fn delivery(status: u16, reason: &str) -> Delivery {
     match status {
         200 => Delivery::Sent,
         // The app was deleted, or the user turned its notifications off for good.
         410 => Delivery::Gone,
         // A token from the other environment, or another app's.
-        400 if matches!(reason.as_str(), "BadDeviceToken" | "DeviceTokenNotForTopic") => Delivery::Gone,
+        400 if matches!(reason, "BadDeviceToken" | "DeviceTokenNotForTopic") => Delivery::Gone,
         _ => Delivery::Failed,
+    }
+}
+
+/// What to do with a device after APNs answered a send to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Delivered. `moved`: at the other environment than the one the device
+    /// signed up with, so the device is saved with that one from now on.
+    Sent { moved: bool },
+    /// Send again at this environment before giving the device up.
+    Retry(Env),
+    /// APNs says the token is no good: forget the device.
+    Remove,
+    /// Not delivered this time (a refused provider token, too many
+    /// requests, APNs down): keep the device and try next time.
+    Keep,
+}
+
+/// The decision after APNs answered `status` and `reason` to a send at
+/// `tried`, for a device saved with `saved`.
+///
+/// `BadDeviceToken` is also what a token of the other environment gets: the
+/// app guesses its environment from its build (`#if DEBUG`), and a release
+/// build signed for development — run from Xcode, or installed ad hoc —
+/// holds a sandbox token and says "production". So a bad token is tried
+/// once at the other environment before it is removed, and kept there when
+/// it works. `DeviceTokenNotForTopic` (another app's token) and 410 (the app
+/// is gone) are final. A retry that fails for any other reason keeps the
+/// device as it was.
+pub fn next(saved: Env, tried: Env, status: u16, reason: &str) -> Next {
+    let first = tried == saved;
+    match delivery(status, reason) {
+        Delivery::Sent => Next::Sent { moved: !first },
+        Delivery::Gone if first && status == 400 && reason == "BadDeviceToken" => Next::Retry(saved.other()),
+        Delivery::Gone => Next::Remove,
+        Delivery::Failed => Next::Keep,
+    }
+}
+
+/// Whether a 403 means the provider token is refused (expired, or signed
+/// wrongly), so it is thrown away and a new one signed next time. Only at the
+/// device's saved environment: a key limited to one environment gets a 403
+/// at the other one, and the token is fine.
+pub fn provider_token_refused(saved: Env, tried: Env, status: u16) -> bool {
+    status == 403 && saved == tried
+}
+
+/// A device token as it may appear in a log: its first 8 characters, never
+/// the whole token (the token is what a notification is addressed with).
+/// Counted in characters, so a token that is not hex is still cut.
+pub fn token_prefix(token: &str) -> String {
+    token.chars().take(8).collect()
+}
+
+/// The device in a log line: `7bfbcfbb… (production)`.
+pub fn describe(token: &str, env: Env) -> String {
+    format!("{}… ({})", token_prefix(token), env.name())
+}
+
+/// A log line for APNs' answer: `400 BadDeviceToken` — the status, and the
+/// reason when there is one.
+pub fn describe_answer(status: u16, reason: &str) -> String {
+    if reason.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} {reason}")
     }
 }
 
@@ -193,11 +301,77 @@ mod tests {
     #[test]
     fn answers_decide_whether_the_device_is_kept() {
         assert_eq!(delivery(200, ""), Delivery::Sent);
-        assert_eq!(delivery(410, r#"{"reason":"Unregistered"}"#), Delivery::Gone);
-        assert_eq!(delivery(400, r#"{"reason":"BadDeviceToken"}"#), Delivery::Gone);
-        assert_eq!(delivery(400, r#"{"reason":"DeviceTokenNotForTopic"}"#), Delivery::Gone);
-        assert_eq!(delivery(400, r#"{"reason":"BadCollapseId"}"#), Delivery::Failed);
-        assert_eq!(delivery(403, r#"{"reason":"ExpiredProviderToken"}"#), Delivery::Failed);
+        assert_eq!(delivery(410, "Unregistered"), Delivery::Gone);
+        assert_eq!(delivery(400, "BadDeviceToken"), Delivery::Gone);
+        assert_eq!(delivery(400, "DeviceTokenNotForTopic"), Delivery::Gone);
+        assert_eq!(delivery(400, "BadCollapseId"), Delivery::Failed);
+        assert_eq!(delivery(403, "ExpiredProviderToken"), Delivery::Failed);
         assert_eq!(delivery(429, ""), Delivery::Failed);
+    }
+
+    #[test]
+    fn a_bad_token_is_tried_at_the_other_environment_once() {
+        let bad = "BadDeviceToken";
+        use Env::*;
+        assert_eq!(next(Production, Production, 400, bad), Next::Retry(Sandbox));
+        assert_eq!(next(Sandbox, Sandbox, 400, bad), Next::Retry(Production));
+        // Bad at both: gone.
+        assert_eq!(next(Production, Sandbox, 400, bad), Next::Remove);
+        // Good at the other one: kept there.
+        assert_eq!(next(Production, Sandbox, 200, ""), Next::Sent { moved: true });
+        assert_eq!(next(Production, Production, 200, ""), Next::Sent { moved: false });
+        // The other environment fails for another reason: keep it as it was.
+        assert_eq!(next(Production, Sandbox, 429, "TooManyRequests"), Next::Keep);
+        assert_eq!(next(Production, Sandbox, 410, "Unregistered"), Next::Remove);
+    }
+
+    #[test]
+    fn final_answers_remove_without_a_retry() {
+        use Env::*;
+        assert_eq!(next(Production, Production, 410, "Unregistered"), Next::Remove);
+        assert_eq!(next(Sandbox, Sandbox, 400, "DeviceTokenNotForTopic"), Next::Remove);
+        assert_eq!(next(Sandbox, Sandbox, 403, "ExpiredProviderToken"), Next::Keep);
+        assert_eq!(next(Sandbox, Sandbox, 500, ""), Next::Keep);
+    }
+
+    #[test]
+    fn logs_name_a_device_by_its_first_eight_characters() {
+        let token = "7bfbcfbb".to_string() + &"0a".repeat(28);
+        let line = describe(&token, Env::Production);
+        assert_eq!(line, "7bfbcfbb… (production)");
+        assert!(!line.contains(&token));
+        assert_eq!(token_prefix("abc"), "abc");
+        assert_eq!(token_prefix("abcdefgé123"), "abcdefgé");
+        assert_eq!(describe_answer(400, "BadDeviceToken"), "400 BadDeviceToken");
+        assert_eq!(describe_answer(500, ""), "500");
+        assert_eq!(reason(r#"{"reason":"BadDeviceToken"}"#), "BadDeviceToken");
+        assert_eq!(reason("oops"), "");
+        assert_eq!(Env::Sandbox.other(), Env::Production);
+    }
+
+    #[test]
+    fn settling_leaves_a_fresh_sign_up_alone() {
+        let dev = |t: &str, env| Device { token: t.repeat(64), env };
+        let mut devices = vec![dev("a", Env::Production), dev("b", Env::Production), dev("c", Env::Sandbox), dev("d", Env::Sandbox)];
+        let gone = [dev("a", Env::Production), dev("c", Env::Production)];
+        let moved = [(dev("b", Env::Production), Env::Sandbox), (dev("d", Env::Production), Env::Production)];
+        settle(&mut devices, &gone, &moved);
+        // a removed, b moved; c and d signed up again with another
+        // environment while the send went on: left as they are.
+        assert_eq!(devices, vec![dev("b", Env::Sandbox), dev("c", Env::Sandbox), dev("d", Env::Sandbox)]);
+    }
+
+    #[test]
+    fn only_a_403_at_the_saved_environment_refuses_the_provider_token() {
+        assert!(provider_token_refused(Env::Production, Env::Production, 403));
+        assert!(!provider_token_refused(Env::Production, Env::Sandbox, 403));
+        assert!(!provider_token_refused(Env::Production, Env::Production, 400));
+    }
+
+    #[test]
+    fn env_names_are_the_ones_on_disk() {
+        for env in [Env::Sandbox, Env::Production] {
+            assert_eq!(serde_json::to_string(&env).unwrap(), format!("\"{}\"", env.name()));
+        }
     }
 }
