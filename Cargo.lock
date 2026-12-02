@@ -2558,6 +2558,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml",
+ "toml_edit",
  "unicode-width 0.2.0",
  "whisper-rs",
 ]
@@ -2574,6 +2575,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "toml",
 ]
 
 [[package]]

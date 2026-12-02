@@ -21,7 +21,7 @@ export interface Entry {
 }
 
 /** `act(a)` selects the row and presses `a`'s key. */
-export function taskEntries(task: TaskItem, act: (a: Action) => void, answers: boolean): Entry[] {
+export function taskEntries(task: TaskItem, act: (a: Action) => void, answers: boolean, review?: (ask: string) => void): Entry[] {
   if (task.pending) return [];
   const out: Entry[] = [];
   if (answers && task.answerable) {
@@ -30,6 +30,11 @@ export function taskEntries(task: TaskItem, act: (a: Action) => void, answers: b
   }
   out.push({ label: 'go to task', key: '⏎', tone: 'pri', wide: true, run: () => act('open') });
   if (task.locked) out.push({ label: 'unlock secrets', key: 'u', wide: true, run: () => act('unlock') });
+  // `u` reviews what the task asks for: secrets first, else a schedule.
+  else if (task.asks?.length && review) {
+    const ask = task.asks[0];
+    out.push({ label: 'review schedule', key: 'u', wide: true, run: () => review(ask) });
+  }
   if (task.links.length) out.push({ label: 'links', key: 'L', run: () => act('links') });
   out.push({ label: 'rename', key: 'r', run: () => act('rename') });
   out.push({ label: 'edit repos', key: 'e', run: () => act('edit_repos') });

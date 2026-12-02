@@ -14,6 +14,7 @@ import { LinksMenu } from './LinksMenu';
 import { ATTACH_INPUT, KeyBar } from './KeyBar';
 import { PasteBox } from './PasteBox';
 import { SecretsForm } from './SecretsForm';
+import { ScheduleApproval } from './ScheduleApproval';
 import { Sidebar } from './Sidebar';
 import { TaskTabs } from './TaskTabs';
 import { PagePane } from './PagePane';
@@ -142,6 +143,9 @@ export function App() {
   const [pasteBox, setPasteBox] = useState<string | null>(null);
   /** The task whose secrets form owns the column (the column's `u`). */
   const [secretsTask, setSecretsTask] = useState<string | null>(null);
+  /** The schedule whose approval form owns the column: from a notification
+   * (`?approve=`) or the header's clock button. */
+  const [approveId, setApproveId] = useState<string | null>(null);
   /** What a copied link says, for a moment. */
   const [linkNote, setLinkNote] = useState<string | null>(null);
   /** A link a finger is held on in the terminal, and where: copy or open it. */
@@ -172,9 +176,15 @@ export function App() {
   /** The wanted task came from a secrets notification: answer it (unlock)
    * rather than just switch to it. */
   const wantUnlock = useRef(false);
+  /** The approval form's schedule, for `openWanted` (a ref: it runs from the
+   * connection's handler). Set at once on opening, before React renders. */
+  const approveOpen = useRef<string | null>(null);
   /** The last task to go back to once a new session sends its first view. */
   const restoreTask = useRef<string | null>(null);
   const lastView = useRef<ColumnView | null>(null);
+  /** The view as drawn, with the selection a click predicts before the
+   * server's view confirms it: what a key acts on. */
+  const shownView = useRef<ColumnView | null>(null);
 
   const conn = useRef<Connection | null>(null);
   /** Off-screen: focusing it is what raises a phone's keyboard for the column. */
@@ -317,7 +327,31 @@ export function App() {
     }
     conn.current?.send(msg);
   }, []);
-  const sendKey = useCallback((k: Omit<KeyMessage, 'type'>) => send({ type: 'key', ...k }), [send]);
+  /** A schedule's approval form, in the column's place. */
+  const openApprovalForm = useCallback((id: string) => {
+    approveOpen.current = id;
+    setSecretsTask(null);
+    setApproveId(id);
+    setVisible(true);
+    setFocus('column');
+  }, []);
+  const sendKey = useCallback(
+    (k: Omit<KeyMessage, 'type'>) => {
+      // `u` reviews what a row asks for: its secrets (the column's unlock),
+      // else a schedule its agent asked to turn on — the form, so the
+      // schedule is read before it is turned on.
+      const v = shownView.current ?? lastView.current;
+      if (!k.ctrl && !k.alt && k.key === 'u' && v?.mode.kind === 'list') {
+        const row = v.items.find((i): i is Extract<Item, { kind: 'task' }> => i.kind === 'task' && i.selected);
+        if (row?.asks?.length && !row.locked) {
+          openApprovalForm(row.asks[0]);
+          return;
+        }
+      }
+      send({ type: 'key', ...k });
+    },
+    [send, openApprovalForm],
+  );
 
   const columnHasKeys = focus === 'column' && visible;
 
@@ -427,8 +461,13 @@ export function App() {
               setFocus('terminal');
             }
             break;
+          case 'review':
+            openApprovalForm(msg.id);
+            break;
           case 'unlock':
             // The column's `u`: the page's own form, in the column's place.
+            setApproveId(null);
+            approveOpen.current = null;
             setSecretsTask(msg.task);
             setVisible(true);
             setFocus('column');
@@ -509,6 +548,9 @@ export function App() {
     const unlock = wantUnlock.current;
     wantUnlock.current = false;
     conn.current?.send({ type: 'click', kind: 'task', id });
+    // A schedule's approval form is open (the notification named the task
+    // that asked): the task is selected beside it, never opened over it.
+    if (approveOpen.current) return;
     conn.current?.send({ type: 'action', name: unlock ? 'unlock' : 'open' });
     // An unlock answers with the secrets form, which owns the column.
     if (unlock) return;
@@ -544,6 +586,14 @@ export function App() {
   useEffect(() => {
     const url = new URL(location.href);
     const task = url.searchParams.get('task');
+    // A schedule's approval: its form, in the column's place.
+    const openApproval = openApprovalForm;
+    const approve = url.searchParams.get('approve');
+    if (approve) {
+      openApproval(approve);
+      url.searchParams.delete('approve');
+      history.replaceState(null, '', url.pathname + (url.search || '') + url.hash);
+    }
     if (task) {
       wantTask.current = task;
       wantUnlock.current = url.searchParams.get('unlock') === '1';
@@ -553,6 +603,7 @@ export function App() {
     }
     push.register().then(() => push.state()).then(setPushState);
     const onMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'open-approval' && typeof ev.data.approve === 'string') openApproval(ev.data.approve);
       if (ev.data?.type === 'open-task' && typeof ev.data.task === 'string') {
         wantTask.current = ev.data.task;
         wantUnlock.current = ev.data.unlock === true;
@@ -565,6 +616,8 @@ export function App() {
       if (!address) return;
       const url = new URL(address, window.location.origin);
       const task = url.searchParams.get('task');
+      const approve = url.searchParams.get('approve');
+      if (approve) openApproval(approve);
       if (task) onMessage(new MessageEvent('message', { data: { type: 'open-task', task, unlock: url.searchParams.get('unlock') === '1' } }));
     };
     const onAppTap = (e: Event) => openAddress(String((e as CustomEvent<string>).detail ?? '/'));
@@ -853,7 +906,7 @@ export function App() {
         msg.ctrl = true;
         setCtrlSticky(false);
       }
-      send(msg);
+      sendKey(msg);
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -1439,6 +1492,7 @@ export function App() {
     [view, pending, ack],
   );
   const shown = predicted?.view ?? view;
+  shownView.current = shown;
   // A tabbed task window: the page draws its tabs (TaskTabs, `view.window_tab`).
   const windowTab = shown?.window_tab ?? null;
   // The task's pages (lib/pages), and the one this device shows over the
@@ -1606,6 +1660,7 @@ export function App() {
         onSpeakStop={stopSpeaker}
         sidebarShown={sidebarShown}
         onSidebar={() => toggleSidebarRef.current()}
+        onApprovals={openApprovalForm}
       />
       {heldLink && (
         <LinksMenu
@@ -1675,6 +1730,7 @@ export function App() {
               onWantKeyboard={wantKeyboard}
               touch={touch}
               onForm={onForm}
+              onApproval={openApprovalForm}
               menu={
                 <MoreMenu
                   status={status}
@@ -1688,7 +1744,20 @@ export function App() {
               }
               onClose={overlay ? toggleColumn : undefined}
               pageForm={
-                secretsTask && (
+                approveId ? (
+                  <ScheduleApproval
+                    key={approveId}
+                    id={approveId}
+                    approval={shown?.approvals?.find((a) => a.id === approveId)}
+                    loaded={!!shown}
+                    touch={touch}
+                    onClose={(outcome) => {
+                      setApproveId(null);
+                      approveOpen.current = null;
+                      if (outcome) notice(outcome);
+                    }}
+                  />
+                ) : secretsTask && (
                   <SecretsForm
                     key={secretsTask}
                     task={secretsTask}

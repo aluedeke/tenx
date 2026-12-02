@@ -30,6 +30,7 @@ forwards keys and clicks. This file is the contract between `src/web/` and
 | `GET /speech[?language=]` (WebSocket) | cookie + Origin | Live dictation, one socket per recording (`dictate.rs`). The page sends binary frames of 16-bit little-endian PCM, 16 kHz mono, as it records, then `{"type":"stop"}`. While audio comes in, about once a second: `{"type":"live","done":…,"committed":…,"tentative":…,"corrected":bool}` — `done` (finished sentences, each after its own final pass) and `committed` (words two runs agreed on) never change, `tentative` may; `corrected` when a sentence's final pass changed a word. After stop: `{"type":"text","text":…}` (empty when there was no speech) or, at any time, `{"type":"error","error":…}`; then it closes. With `[speech] url` a speech server hears the runs, in the page's `language` or else the one its first run of two words or more heard, and live text is cut into sentences at pauses; when it fails, `tenx-whisper` hears the rest of the recording — the messages are the same. With `TENX_WEB_STT_URL` there are no `live` messages: the whole recording goes to that server on stop. At most ~13 minutes. |
 | `POST /secrets?task=<id>` | cookie + Origin | The task's pending secrets requests, for the page's secrets form (`src/web/secrets.rs`): `{title, requests: [{name, ask: "release" \| "value", why, sealed_in, clipboard, in_task}], passphrase, problem, workspace}`. `sealed_in`: where a release comes from, the one used first (`task bundle`, `workspace bundle`, a repo file). `workspace`: a new value may be kept in the workspace bundle (the workspace is outside git), so the form offers it per value — not for one whose name the task's own bundle holds (`in_task`): that value stays in the task's bundle. `clipboard`: `true` for a value the agent asked for from the clipboard (`need --clipboard`); the form fills it from the Mac's clipboard (`/clipboard/get`) when the user asks. `passphrase`: the age identity is passphrase-protected, so the form asks for it; `problem`: why granting can't work from here (no identity yet — that is created at the terminal), `null` otherwise. Answering it in the terminal (`tenx secrets fulfill`) is the same sitting. `422` for an unknown task. |
 | `POST /secrets/answer?task=<id>` | cookie + Origin | The form's answers, JSON (at most 256 KB): `{shown, granted, values: [[name, value]], workspace: [name], note, passphrase}`. `workspace`: the value requests whose value goes to the workspace bundle instead of the task's (a name the task's bundle already holds stays there). Of the `shown` names the `granted` ones are granted, the rest denied with `note`; a name answered elsewhere since, or one that arrived after the form opened, is left alone (`tenx_core::secrets::plan_answers`). The passphrase is typed into `age`'s own prompt through a pty (`age` takes it from nowhere else); it gets one try, and a wrong one changes nothing — the denials too wait for it. Answers `{denied, released, skipped}` (`skipped`: granted value requests left empty, still pending). `422` with the reason when nothing was changed. Values and passphrase are never logged. |
+| `POST /schedules/answer` | cookie + Origin | A person's answer to a schedule waiting for approval (`view.approvals`), JSON (at most 4 KB): `{id, answer: "approve" \| "deny", hash}` — `id` is `<workspace>/<schedule>`, `hash` the approval's `hash`, the text the page showed. Approve turns the schedule on and records what its file says as approved; deny leaves it paused, or pauses a `changed` one; either drops the request. `{"ok": true}`; `409` with the reason when nothing waits any more or the file changed since it was shown (then nothing is turned on). Never through `/mcp`: an agent must not approve its own schedule. |
 | `POST /speak?task=<id>` | cookie + Origin | The last reply of the task's agent (`<id>`: a column row's id, `<workspace>/<slug>`), to read aloud: the agent's last message since the last prompt, from its transcript (what `tenx task output` prints last), made speakable (`tenx_core::readaloud`: code blocks left out, links read as their text, table rows as lists) and cut into pieces of whole sentences (`tenx_core::tts::pieces`: a short first one, so the voice starts soon). Answers `{"pieces": [...]}` and starts `tenx-tts` loading. `422` with the reason when there is no such task, no reply since the last prompt, or no `[read_aloud] model` set. |
 | `POST /speak/audio` | cookie + Origin | The body (UTF-8 text, one piece; at most 64 KB) read aloud on this machine by `tenx-tts` (Kokoro through sherpa-onnx) with `[read_aloud]` from the config: `audio/wav`, 16-bit mono at the model's rate (24 kHz). One piece at a time. The page asks for the next piece while one plays. `400` for a body that isn't UTF-8 or is empty, `502` with the reason when no model is set or the program fails. |
 | `POST /transcribe[?language=]` | cookie + Origin | One recording at once (the page streams to `/speech` instead): a recording (`Content-Type` `audio/wav`, `audio/mp4`, `audio/webm` or `audio/ogg`; at most 25 MB), turned into text on this machine: by the speech server at `[speech] url` (OpenAI's transcription API; a long recording in pieces of at most 25 s cut at pauses; `tenx-whisper` when it fails), else by `tenx-whisper` with `[speech] model` from the config (both 16 kHz mono 16-bit WAV only — what the page sends), or by the whisper.cpp `whisper-server` at `TENX_WEB_STT_URL` when that is set (any of the formats). `language`: a Whisper code or `auto`, anything else dropped. Answers `{"text": …}`, trimmed; `502` with the reason when no model is set, or the program or server fails. |
@@ -91,6 +92,13 @@ Two frame kinds:
 // [{icon, icon_tone?, label, checks?, parts?: [{text, tone, pill?}], url?,
 // kind?}]}]}` — tenx_core::sidebar. A tone is plain | good | warn | bad |
 // merged | muted; `checks` is one tone per PR check (drawn as squares).
+// `view.approvals` lists the schedules waiting for a person's approval,
+// oldest request first — one an agent asked for, and every one whose file
+// says on but isn't what a person approved (`changed: true`; then `age` is
+// the file's, and `asked` is false — with `asked_by`/`why` null — unless an agent also asked): `[{id, name, title, ws, ws_color, when, next,
+// prompt, target, repos, agent, agent_args, timeout, secrets, asked_by:
+// {id, title} | null, why, changed, asked, age, text, hash}]` — the page offers them with
+// the header's clock button and answers with `POST /schedules/answer`.
 
 // With `patch=1`, every view after a socket's first is sent as what changed
 // since the one before (tenx-core/src/viewpatch.rs; the page's side is
@@ -119,6 +127,13 @@ Two frame kinds:
 // column's place. The terminal client opens `tenx secrets fulfill` in a tmux
 // popup instead; a web page can paste into a form, not into a terminal.
 { "type": "unlock", "task": "tenx/cloud-tasks" }
+
+// The column asked to review a schedule a task's agent asked to turn on
+// (`u` on that task's row): the page opens its approval form for that
+// schedule, `<workspace>/<name>` as in `view.approvals`. The page also opens
+// it on `u` by itself when it sees the row selected; this message makes it
+// work when it doesn't (a selection the page hasn't been told yet).
+{ "type": "review", "id": "acme/nightly-deps" }
 
 // Show this task (a row id): `tenx_focus_task` from the voice assistant
 // talking in this page (`/mcp` with this page's `tenx-session`). The page
@@ -254,7 +269,7 @@ Everything is also reachable by pointer. A header runs across the page: `☰`
 overlay), then the current task (`view.current` — glyph, title, workspace,
 its reason chip; tapping it opens the column on that task with a `task`
 click), then `● next`, `+`, the notifications bell, the connection and `?`.
-A task's rows carry no link chips (only `run`, a scheduled run's ⏰ chip);
+A task's rows carry no link chips (only `run`, a scheduled run's chip, starting with ◷, which the page draws as its clock icon);
 `links` is everything the
 task links to: the header's ↗ (the current task's; inside ⋯ on the narrowest
 phones) and the column's `links` mode show it as a menu, or a bottom sheet on
@@ -264,7 +279,14 @@ In the column, a click selects a row, a double click opens it. A row's controls 
 chip (`answerable`), and the row's menu — `⋯`, a right-click, or on touch a
 long-press (a bottom sheet) — for open, unlock (`locked`), links (`links`), rename, edit
 repos, close, pin / unpin (`pinned`, also a 📌 on the row) and delete; on touch a swipe uncovers allow / deny (left) or
-delete (right). The header's `+`, `● next` (shown when a task other than the
+delete (right). A row whose agent asked for a schedule to be turned on has
+`asks` (`<workspace>/<name>`, oldest first), is filed under WAITING FOR INPUT
+and its `reason` is `◷ turn on schedule <title>?`; its chip's "review" button,
+its menu's "review schedule", and `u` with that row selected (when it has no
+secrets, which `u` unlocks first), open the page's approval form for `asks[0]`
+and send nothing. `A`/`D` stay the permission prompt's: on such a row the column
+answers neither and says "u reviews the schedule" — the terminal's column
+answers `A`/`D` there directly. The header's `+`, `● next` (shown when a task other than the
 current one needs you) and `?` send a menu of `quick` / `new` (on Repos of
 `add_repo` / `new_workspace`), `next` and `help`. The column's forms
 (new task, new workspace, add repo, edit repos, rename) are native web forms —
@@ -296,7 +318,9 @@ What the service worker (`web/public/sw.js`) receives, encrypted (RFC 8291 `aes1
 { "title": "Fix login timeout", "body": "permission: Bash · acme", "tag": "acme/fix-login-timeout", "url": "/?task=acme/fix-login-timeout" }
 ```
 
-Sent on the edges the attention watcher notifies on (a task going Blocked or Signaled, a secrets request), once per edge. `tag` replaces an older notification for the same task. A tap focuses an open page and posts it `{type: "open-task", task}`, or opens `url`; either way the page selects the task (`click`) and opens it (`action: open`).
+Sent on the edges the attention watcher notifies on (a task going Blocked or Signaled, a secrets request, a schedule waiting for approval), once per edge. `tag` replaces an older notification for the same task. A tap focuses an open page and posts it `{type: "open-task", task}`, or opens `url`; either way the page selects the task (`click`) and opens it (`action: open`).
+
+A schedule waiting for approval is `{"title": "<schedule title>", "body": "schedule cron 0 6 * * 1-5 · <why> · <workspace>", "tag": "schedule:<ws>/<name>", "url": "/?task=<asking task>&approve=<ws>/<name>"}` (just `/?approve=…` for a schedule no task asked for): a tap posts `{type: "open-task", task}` and `{type: "open-approval", approve}` to an open page (the iOS app hands the page the same address), and the page opens its approval form in the column's place, from `view.approvals`. Not sent to MCP sessions as `attention`.
 
 The marker: `view.current` (and each task's `current`) is what the terminal
 area shows (`Column::is_shown`) — the session's current window, or, while the

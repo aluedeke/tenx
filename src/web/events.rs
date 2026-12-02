@@ -213,7 +213,9 @@ pub(super) fn notifier(push: Arc<crate::push::Push>, hub: Arc<Hub>) {
         let snapshot = crate::cli::watch::resolve_all();
         let notes = attention.step(&snapshot);
         let at = now_at();
-        for (note, _) in &notes {
+        // A schedule's approval is a person's to give: an MCP client (an
+        // agent) hears nothing of it.
+        for (note, _) in notes.iter().filter(|(n, _)| n.approve.is_none()) {
             let task = TaskRef { workspace: note.workspace.clone(), task: note.slug.clone(), title: note.task.clone() };
             hub.publish(EventKind::Attention, &mcppush::attention(&at, &task, note.status, note.reason.as_deref()), None);
         }

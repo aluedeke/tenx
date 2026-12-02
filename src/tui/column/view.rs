@@ -54,6 +54,99 @@ pub(crate) struct ColumnView {
     pub(crate) help: Vec<HelpSection>,
     /// The sidebar of the task the task area shows.
     pub(crate) sidebar: Option<SidebarView>,
+    /// Schedules an agent added or asked to turn on, waiting for a person's
+    /// approval (`POST /schedules/answer`), oldest request first.
+    pub(crate) approvals: Vec<ApprovalView>,
+}
+
+/// A schedule waiting for approval: what the person reads before they turn
+/// it on.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct ApprovalView {
+    /// `<workspace name>/<schedule name>`.
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) ws: String,
+    pub(crate) ws_color: String,
+    /// `cron <spec>` or `every <interval>`.
+    pub(crate) when: String,
+    /// Its first run once turned on, local time.
+    pub(crate) next: Option<String>,
+    pub(crate) prompt: String,
+    /// The existing task each run is sent to; `None`: a new task per run.
+    pub(crate) target: Option<String>,
+    /// A new run's repos; `None`: all of them.
+    pub(crate) repos: Option<Vec<String>>,
+    pub(crate) agent: String,
+    /// What each run may do without asking.
+    pub(crate) agent_args: String,
+    pub(crate) timeout: String,
+    pub(crate) secrets: Vec<String>,
+    /// The task whose agent asked, when it asked from one.
+    pub(crate) asked_by: Option<AskedBy>,
+    pub(crate) why: Option<String>,
+    /// On in the file but not what a person approved — an agent turned it on
+    /// or changed it, or someone edited it by hand. It doesn't run until it
+    /// is approved; denying it pauses it.
+    pub(crate) changed: bool,
+    /// An agent asked: `asked_by` and `why` are its own, when it gave them.
+    pub(crate) asked: bool,
+    /// How long ago it asked (or the file changed), e.g. `5m`.
+    pub(crate) age: String,
+    /// The file as written: what approving turns on.
+    pub(crate) text: String,
+    /// `tenx_core::schedule::file_hash` of `text`, sent back with the answer.
+    pub(crate) hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct AskedBy {
+    /// A column row's id.
+    pub(crate) id: String,
+    pub(crate) title: String,
+}
+
+impl Column {
+    pub(super) fn build_approval_views(&self) -> Vec<ApprovalView> {
+        self.approvals
+            .iter()
+            .map(|p| {
+                let f = &p.file;
+                ApprovalView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    title: p.title.clone(),
+                    ws: p.ws.config.name.clone(),
+                    ws_color: palette::workspace_color(&p.ws.config.name).hex(),
+                    when: tenx_core::schedule::when_label(f),
+                    next: p.next.map(|t| crate::cli::schedule::fmt_time(Some(t))),
+                    prompt: f.prompt.clone(),
+                    target: (!f.target.is_empty() && f.target != "new").then(|| f.target.clone()),
+                    repos: f.repos.clone(),
+                    agent: f.agent.clone(),
+                    agent_args: f.agent_args.clone(),
+                    timeout: f.timeout.clone(),
+                    secrets: f.secrets.clone(),
+                    asked_by: p.request.task.as_ref().map(|id| AskedBy {
+                        id: id.clone(),
+                        title: self
+                            .rows
+                            .iter()
+                            .find(|r| row_id(r) == *id)
+                            .map(|r| r.title.clone())
+                            .unwrap_or_else(|| id.clone()),
+                    }),
+                    why: p.request.why.clone(),
+                    changed: p.changed,
+                    asked: p.asked,
+                    age: tenx_core::time::format_age(p.request.requested.into()),
+                    text: p.text.clone(),
+                    hash: p.hash.clone(),
+                }
+            })
+            .collect()
+    }
 }
 
 /// A tabbed task's pages (`tenx_core::pages`): the web pages the page's tab
@@ -175,12 +268,16 @@ pub(crate) struct TaskItem {
     /// The pending secrets requests, each with the agent's reason — what
     /// `locked` is about, for a front end to show before you answer.
     pub(crate) wants: Vec<Wanted>,
+    /// Schedules its agent asked a person to turn on (`<workspace>/<name>`,
+    /// oldest first): the page opens the approval form for the first one
+    /// from the row's "review", its menu and `u` (secrets come first).
+    pub(crate) asks: Vec<String>,
     /// Its agent, when it isn't the default (Claude): `codex`, `pi`, or
     /// `→ <name>` for a Claude session run as a Claude Code agent.
     pub(crate) agent: Option<String>,
     /// How long it has rested (blocked, signaled and done rows only).
     pub(crate) age: Option<String>,
-    /// A scheduled run's chip: ⏰ and how it ended.
+    /// A scheduled run's chip: ◷ and how it ended.
     pub(crate) run: Option<Chip>,
     /// Everything it links to, in display order — what `L` lists.
     pub(crate) links: Vec<LinkView>,
@@ -514,6 +611,8 @@ fn list_hint(column: &Column) -> &'static str {
         (InputMode::Normal, Tab::Tasks) if column.selected_row().is_some_and(|r| r.pending) => "setting up · esc detach",
         (InputMode::Normal, Tab::Tasks) if column.selected_answerable() => "A/D answer · ⏎ open",
         (InputMode::Normal, Tab::Tasks) if column.selected_has_secrets() => "u unlock · D reject · ⏎ open",
+        (InputMode::Normal, Tab::Tasks) if column.selected_asks() && column.in_web() => "u review schedule · ⏎ open",
+        (InputMode::Normal, Tab::Tasks) if column.selected_asks() => "u review · A/D schedule · ⏎ open",
         (InputMode::Normal, Tab::Tasks) if column.selected_row().is_some_and(|r| r.window_id.is_none()) => {
             "closed · ⏎ open · ↓↑ move"
         }
@@ -592,6 +691,7 @@ impl Column {
                 .collect(),
             help: KEYS.iter().map(|(section, keys)| HelpSection { section, keys: keys.to_vec() }).collect(),
             sidebar: self.sidebar(),
+            approvals: self.approval_views.clone(),
         }
     }
 
@@ -643,6 +743,7 @@ impl Column {
                         why: row.secrets_why.iter().find(|(n, _)| n == name).map(|(_, w)| w.clone()).unwrap_or_default(),
                     })
                     .collect(),
+                asks: row.asks.iter().map(|a| a.id.clone()).collect(),
                 agent: row.agent_label(),
                 age: row.changed.filter(|_| rested).map(workspace::format_age),
                 run: run_chip(row).map(|(label, rgb)| Chip { label, fg: rgb.hex(), bg: None }),

@@ -297,6 +297,15 @@ const SHIPPED_SKILLS: &[u64] = &[
     0x937e425b27b6fb0e, // tenx: workspace secrets, portable
     0x23bd951cdb81eb87, // tenx: notifying the user
     0x2efc9abba79207d2, // tenx: notifying the user, portable
+    0xe0267e541355fa54, // tenx: schedule approval in tenx web
+    0x7f897720df837a95, // portable tenx: schedule approval in tenx web
+    0xb4cd7bf74965ae64, // tenx: an agent runs only a schedule that is on
+    0xfca25ee604940d9d, // portable tenx: an agent runs only a schedule that is on
+    0x3444caaf09a666ce, // tenx: don't edit a schedule's file, it stops until approved
+    0xe21f809e2287f52f, // portable tenx: don't edit a schedule's file, it stops until approved
+    0xe7cc667742ae571c, // tenx: ask from your own task, check the answer with schedule list
+    0x740c5176faa9f827, // portable tenx: ask from your own task, check the answer with schedule list
+
 ];
 
 fn prompt_yes_no(question: &str) -> Result<bool> {

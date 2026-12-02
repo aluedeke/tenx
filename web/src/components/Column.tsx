@@ -16,6 +16,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import { PopupLayer, Slide, jobEntries, subEntries, taskEntries, useRowGestures, type Popup, type Reveal } from './RowActions';
 import type { Action, Click, ColumnView, Footer, FormOp, Item, JobItem, ModeView, SubItem, TaskItem } from '@/protocol';
 import { RenameForm, WebForms } from './WebForms';
+import { withClock } from './Clock';
 
 interface Props {
   view: ColumnView | null;
@@ -37,6 +38,8 @@ interface Props {
   touch: boolean;
   /** An edit in one of the column's web forms (`FormOp`). */
   onForm(op: FormOp): void;
+  /** Open the approval form of a schedule a task's agent asked for. */
+  onApproval?(id: string): void;
   /** A form of the page's own (the secrets form) that owns the column. */
   pageForm?: ReactNode;
   /** ⋯ at the tab bar's right end (Header.tsx `MoreMenu`). */
@@ -151,6 +154,7 @@ export function Column(props: Props) {
       onAction(action);
     },
     openPopup: setPopup,
+    onApproval: (id) => props.onApproval?.(id),
     reveal,
     setReveal: (id, side) => setReveal(side ? { id, side } : null),
   };
@@ -219,6 +223,8 @@ interface RowCtl {
   /** Select with `click`, then press `action`'s key. */
   act(click: Click, action: Action): void;
   openPopup(p: Popup): void;
+  /** The approval form of a schedule a task's agent asked for. */
+  onApproval(id: string): void;
   reveal: { id: string; side: Reveal } | null;
   setReveal(id: string, side: Reveal): void;
 }
@@ -279,7 +285,7 @@ function ListItem({ item, first, ctl }: { item: Item; first: boolean; ctl: RowCt
     case 'header':
       return (
         <div className={first ? 'group' : 'group gap'} style={{ color: item.color }}>
-          <span>{item.label}</span>
+          <span>{withClock(item.label)}</span>
           {item.count != null && <span className="count">{item.count}</span>}
         </div>
       );
@@ -336,7 +342,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     const waiting = task.status === 'blocked' || task.status === 'signaled';
     ctl.openPopup({
       at,
-      entries: taskEntries(task, act, true),
+      entries: taskEntries(task, act, true, ctl.onApproval),
       head: {
         glyph: task.glyph,
         color: task.glyph_color,
@@ -354,7 +360,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     pieces.push(
       <span key="reason" className="split" data-testid="answer">
         <span className="s0" style={{ color: task.reason.fg, background: task.reason.bg }}>
-          {task.reason.label}
+          {withClock(task.reason.label)}
         </span>
         <button
           type="button"
@@ -382,10 +388,33 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
         </button>
       </span>,
     );
+  } else if (task.reason && task.asks?.length) {
+    // A schedule its agent asked to turn on: the answer is the form, which
+    // shows what it would run before anything is turned on.
+    const ask = task.asks[0];
+    pieces.push(
+      <span key="reason" className="split" data-testid="ask">
+        <span className="s0" style={{ color: task.reason.fg, background: task.reason.bg }}>
+          {withClock(task.reason.label)}
+        </span>
+        <button
+          type="button"
+          className="s1"
+          title="read it, then approve or deny (A)"
+          onClick={(e) => {
+            e.stopPropagation();
+            ctl.onApproval(ask);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          review
+        </button>
+      </span>,
+    );
   } else if (task.reason) {
     pieces.push(
       <span key="reason" className="chip" style={{ color: task.reason.fg, background: task.reason.bg }}>
-        {task.reason.label}
+        {withClock(task.reason.label)}
       </span>,
     );
   }
@@ -403,13 +432,13 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     );
   if (task.age) pieces.push(<span key="age">{task.age}</span>);
   // A scheduled run's chip. No link chips: the sidebar lists the links.
-  if (task.run) pieces.push(<span key="run" style={{ color: task.run.fg }}>{task.run.label}</span>);
+  if (task.run) pieces.push(<span key="run" style={{ color: task.run.fg }}>{withClock(task.run.label)}</span>);
 
   const sel = task.selected && ctl.focused;
   // The delete prompt sits on the row it deletes (the selection).
   const confirming = ctl.confirming && task.selected;
   const menu = (at: { left: number; top: number }) =>
-    ctl.touch ? sheet(at) : ctl.openPopup({ at, entries: taskEntries(task, act, false) });
+    ctl.touch ? sheet(at) : ctl.openPopup({ at, entries: taskEntries(task, act, false, ctl.onApproval) });
   const busy = ctl.busy === task.id;
   const cls = ['row', 'task', task.current && 'cur', (sel || confirming) && 'sel', confirming && 'conf', busy && 'busy']
     .filter(Boolean)

@@ -14,6 +14,7 @@ import { PopupLayer, type Popup } from './RowActions';
 import type { Action, ColumnView, TaskItem } from '@/protocol';
 import type { Status } from '@/lib/connection';
 import type { PushState } from '@/lib/push';
+import { CLOCK } from './Clock';
 
 interface Props {
   view: ColumnView | null;
@@ -38,6 +39,8 @@ interface Props {
   /** The sidebar is shown; its button shows or hides it. */
   sidebarShown: boolean;
   onSidebar(): void;
+  /** Open the approval form of a schedule waiting for one. */
+  onApprovals(id: string): void;
 }
 
 /** The speaker button: off, waiting for the audio, reading aloud, or
@@ -140,6 +143,18 @@ export function Header(props: Props) {
             <span className={`hstatus ${status}`} data-testid="conn-alert">
               {label}
             </span>
+          )}
+          {view && view.approvals?.length > 0 && (
+            <button
+              type="button"
+              className="hbtn hot"
+              data-testid="approvals"
+              title={`${view.approvals.length === 1 ? 'a schedule waits' : `${view.approvals.length} schedules wait`} for your approval`}
+              onClick={() => props.onApprovals(view.approvals[0].id)}
+            >
+              <Icon d={CLOCK} />
+              <span className="nlabel">approve{view.approvals.length > 1 ? ` ${view.approvals.length}` : ''}</span>
+            </button>
           )}
           {another && (
             <button type="button" className="hbtn hot" data-testid="next" title="next task that needs you (n)" onClick={() => onAction('next')}>

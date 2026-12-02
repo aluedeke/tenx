@@ -613,6 +613,9 @@ impl Driver {
                 None => self.column.set_status(format!("no task '{slug}' to unlock")),
             }
         }
+        if let Some(id) = self.column.take_review() {
+            self.send_json(serde_json::json!({ "type": "review", "id": id }));
+        }
         if let Some(v) = self.column.take_agent_view() {
             let req = self.views.start(&mut self.column, v);
             self.request(req);

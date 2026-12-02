@@ -141,7 +141,7 @@ The column lists every task from every registered workspace, sectioned by attent
 | `r` | Rename the task |
 | `x` | Close the task's window (the conversation resumes on next open) |
 | `p` | Pin / unpin the task: sweep never closes a pinned task's window (📌 on its row) |
-| `u` | Unlock pending secrets |
+| `u` | Review what the task asks for: unlock pending secrets, or a schedule its agent asked to turn on |
 | `A`, `D` | Approve or deny the task's permission prompt without visiting it |
 | `D` on a secrets row | Reject its pending secrets requests, with an optional note for the agent |
 | `dd` | Delete the task |
@@ -263,12 +263,12 @@ paused = false
 
 **When it runs.** The watcher checks the schedules once a minute, so runs start while the tenx tmux server is up — closing every terminal doesn't stop it, a reboot does. On a machine you don't sit at, `tenx web service install` starts the server and the watcher at login (with auto-login, after every reboot). A slot missed while tenx was down runs once when it is back, if it is less than `catch_up` old; older ones are recorded as missed. On macOS the watcher keeps the machine from idle sleep while a run goes on.
 
-**Safety.** A schedule an agent adds (`tenx schedule add` from its shell tool, which has no terminal) is written paused, and only a person can turn it on, with `tenx schedule resume <name>` in a terminal. `tenx schedule pause --all` stops every schedule at once.
+**Safety.** A schedule an agent adds (`tenx schedule add` from its shell tool, which has no terminal) is written paused, and only a person can turn it on. It waits for your approval in `tenx web` and the iOS app: the task whose agent asked moves to "waiting for input" with "◷ turn on schedule …?" on its row, a notification opens it, and a form that shows when it runs, what each run is asked and what it may do without asking, with Approve and Deny. `u` on that row (or "review schedule" in its menu) opens the form, as `u` opens the secrets form for secrets. In a terminal, `A`/`D` on that row answer it, and `tenx schedule resume <name>` turns it on too. An agent that runs `resume` only asks again (`--why` says what for). Editing the file doesn't get around this: tenx runs a schedule only as a person approved it, so a changed `schedules/<name>.toml` — `paused = false` written by hand, a new prompt — is off until you approve it again (comments and layout don't count). It then waits behind the clock button in `tenx web`'s header. That holds for your own edits in an editor too: approve the change in `tenx web`, or run `tenx schedule resume <name>` in a terminal. `tenx schedule resume --all` turns back on only schedules that are unchanged since you approved them. After the upgrade that brought this check, every schedule waits until you approve it once. `tenx schedule pause --all` stops every schedule at once.
 
 ```
 tenx schedule list [--json]          every schedule: when, next run, last outcome
 tenx schedule runs [NAME] [--json]   runs, newest first; with a name, its history too
-tenx schedule run <NAME>             start a run now, to try a schedule out
+tenx schedule run <NAME>             start a run now, to try a schedule out (an agent: only one that is on)
 tenx schedule pause|resume <NAME>    (--all for every schedule)
 tenx schedule rm <NAME>              delete a schedule; its runs and history stay
 tenx schedule quiet                  inside a run: nothing to report

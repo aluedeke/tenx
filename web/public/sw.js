@@ -34,12 +34,15 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = new URL((event.notification.data && event.notification.data.url) || '/', self.location.origin);
   const task = url.searchParams.get('task');
+  const approve = url.searchParams.get('approve');
   event.waitUntil(
     (async () => {
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
       const open = windows.find((c) => new URL(c.url).origin === self.location.origin);
       if (open) {
         await open.focus();
+        // The form first: a task named beside it is then only selected.
+        if (approve) open.postMessage({ type: 'open-approval', approve });
         if (task) open.postMessage({ type: 'open-task', task, unlock: url.searchParams.get('unlock') === '1' });
         return;
       }

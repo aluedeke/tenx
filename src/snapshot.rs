@@ -65,6 +65,11 @@ pub(crate) struct Row {
     /// above (`workspace::secrets_why`); read only when something is pending.
     /// For front ends that show why before you answer (the web view).
     pub(crate) secrets_why: Vec<(String, String)>,
+    /// Schedules this task's agent asked a person to turn on
+    /// (`.state/<name>.approval.json` naming this task), oldest first. Frozen
+    /// when the rows are built, like the secrets queues: the column rebuilds
+    /// the rows when they change on disk (`Column::refresh_statuses`).
+    pub(crate) asks: Vec<Ask>,
     /// The task's coding agent (`.tenx-agent` override, else workspace default,
     /// else claude). Shown as a tag when it isn't the default; read when the
     /// rows are built (an agent change is rare and needs a reopen anyway).
@@ -98,6 +103,30 @@ pub(crate) struct Row {
     pub(crate) run: Option<tenx_core::schedule::RunRecord>,
 }
 
+/// A schedule a task asked a person to approve: what its row shows, and
+/// what `A`/`D` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ask {
+    /// `<workspace>/<name>`, the schedule's id.
+    pub(crate) id: String,
+    /// Its title, else its name.
+    pub(crate) title: String,
+}
+
+/// The schedules among `pending` that the task `<ws_name>/<slug>` asked for.
+pub(crate) fn asks_of(
+    pending: &[crate::cli::schedule::Pending],
+    ws_name: &str,
+    slug: &str,
+) -> Vec<Ask> {
+    let task = format!("{ws_name}/{slug}");
+    pending
+        .iter()
+        .filter(|p| p.request.task.as_deref() == Some(task.as_str()))
+        .map(|p| Ask { id: p.id.clone(), title: p.title.clone() })
+        .collect()
+}
+
 impl Row {
     /// The row's agent tag, when it has one: a harness other than Claude by
     /// name (`codex`), a Claude session run as a Claude Code agent as
@@ -111,19 +140,24 @@ impl Row {
     }
     /// Where the row sorts (`tenx_core::column::compare`).
     pub(crate) fn sort_key(&self) -> tenx_core::column::SortKey {
-        tenx_core::column::SortKey { section: self.section, status: self.group, activity: self.activity }
+        tenx_core::column::SortKey {
+            section: self.section,
+            asks_approval: !self.asks.is_empty(),
+            status: self.group,
+            activity: self.activity,
+        }
     }
 
     /// Whether the row wants something from you right now.
     pub(crate) fn needs_you(&self) -> bool {
-        tenx_core::column::needs_you(self.section, self.status)
+        tenx_core::column::needs_you(self.section, self.status, !self.asks.is_empty())
     }
 
     /// The section its *live* state belongs in — differs from `section` once
     /// the list's grouping is stale.
     pub(crate) fn live_section(&self) -> TaskGroup {
         let secrets = !self.secrets_pending.is_empty() || !self.secrets_pending_set.is_empty();
-        tenx_core::column::section(self.status, secrets)
+        tenx_core::column::section(self.status, secrets, !self.asks.is_empty())
     }
 
     /// Whether the task's secrets queues on disk differ from the ones this
@@ -222,7 +256,12 @@ impl Windows {
 /// Every task of `workspaces` as a row, resolved against one read of the
 /// session registry (`sessions`) and one of the windows, in list order.
 /// All file reads: the task tree, the secrets queues and the live cache.
-pub(crate) fn rows(workspaces: &[Workspace], sessions: &[Session], windows: &Windows) -> Vec<Row> {
+pub(crate) fn rows(
+    workspaces: &[Workspace],
+    sessions: &[Session],
+    windows: &Windows,
+    approvals: &[crate::cli::schedule::Pending],
+) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     for (ws_idx, ws) in workspaces.iter().enumerate() {
         for task in ws.tasks().unwrap_or_default() {
@@ -230,8 +269,13 @@ pub(crate) fn rows(workspaces: &[Workspace], sessions: &[Session], windows: &Win
             let secrets_pending = workspace::secrets_pending(&task.path);
             let secrets_pending_set = workspace::secrets_pending_set(&task.path);
             let any_secrets = !secrets_pending.is_empty() || !secrets_pending_set.is_empty();
-            let secrets_why = if any_secrets { workspace::secrets_why(&task.path) } else { Vec::new() };
-            let section = tenx_core::column::section(state.status, any_secrets);
+            let secrets_why = if any_secrets {
+                workspace::secrets_why(&task.path)
+            } else {
+                Vec::new()
+            };
+            let asks = asks_of(approvals, &ws.config.name, &task.name);
+            let section = tenx_core::column::section(state.status, any_secrets, !asks.is_empty());
             rows.push(Row {
                 pending: false,
                 ws_idx,
@@ -254,6 +298,7 @@ pub(crate) fn rows(workspaces: &[Workspace], sessions: &[Session], windows: &Win
                 secrets_pending,
                 secrets_pending_set,
                 secrets_why,
+                asks,
                 section,
                 subagents: state.subagents,
                 pinned: crate::cli::task::is_pinned(&task.path),

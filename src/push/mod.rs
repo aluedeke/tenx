@@ -211,12 +211,30 @@ impl Push {
 
 /// What a phone shows for an attention edge (`events::notifier` sends it).
 pub(crate) fn message(note: &crate::cli::watch::Note) -> Message {
-    let reason = note.reason.clone().unwrap_or_else(|| "waiting for you".into());
+    let reason = note
+        .reason
+        .clone()
+        .unwrap_or_else(|| "waiting for you".into());
+    // A schedule's approval opens its form; a secrets request its unlock
+    // prompt, not just the task.
+    let q = tenx_core::web::query_value;
+    let (tag, url) = match &note.approve {
+        // The task whose agent asked, with the form beside it.
+        Some(schedule) if !note.id.is_empty() => (
+            format!("schedule:{schedule}"),
+            format!("/?task={}&approve={}", q(&note.id), q(schedule)),
+        ),
+        Some(schedule) => (
+            format!("schedule:{schedule}"),
+            format!("/?approve={}", q(schedule)),
+        ),
+        None if note.secrets => (note.id.clone(), format!("/?task={}&unlock=1", note.id)),
+        None => (note.id.clone(), format!("/?task={}", note.id)),
+    };
     Message {
         title: note.task.clone(),
         body: format!("{reason} · {}", note.workspace),
-        tag: note.id.clone(),
-        // A secrets request opens its unlock prompt, not just the task.
-        url: if note.secrets { format!("/?task={}&unlock=1", note.id) } else { format!("/?task={}", note.id) },
+        tag,
+        url,
     }
 }

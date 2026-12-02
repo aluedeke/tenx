@@ -402,8 +402,30 @@ pub fn stt_text(body: &str) -> Result<String, String> {
     Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("no text in the answer").to_string())
 }
 
+/// `s` as a URL query value: everything but RFC 3986's unreserved
+/// characters and `/` percent-encoded, so a workspace named `a&b` stays one
+/// value (`URLSearchParams` decodes it).
+pub fn query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_query_value_keeps_its_ampersand_inside() {
+        assert_eq!(query_value("acme/nightly-deps"), "acme/nightly-deps");
+        assert_eq!(query_value("a&b c#d/x+y"), "a%26b%20c%23d/x%2By");
+        assert_eq!(query_value("ü"), "%C3%BC");
+    }
+
     use super::*;
 
     #[test]

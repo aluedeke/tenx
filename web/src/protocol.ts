@@ -33,6 +33,48 @@ export interface ColumnView {
   help: HelpSection[];
   /** The sidebar of the task the terminal area shows (tenx_core::sidebar). */
   sidebar: SidebarView | null;
+  /** Schedules an agent added or asked to turn on, waiting for a person's
+   * approval (`POST /schedules/answer`), oldest request first. */
+  approvals: ApprovalView[];
+}
+
+/** A schedule waiting for approval (`ApprovalView` in view.rs). */
+export interface ApprovalView {
+  /** `<workspace>/<schedule name>`. */
+  id: string;
+  name: string;
+  title: string;
+  ws: string;
+  ws_color: string;
+  /** `cron <spec>` or `every <interval>`. */
+  when: string;
+  /** Its first run once turned on, local time. */
+  next: string | null;
+  prompt: string;
+  /** The existing task each run goes to; `null`: a new task per run. */
+  target: string | null;
+  /** A new run's repos; `null`: all of them. */
+  repos: string[] | null;
+  agent: string;
+  /** What each run may do without asking. */
+  agent_args: string;
+  timeout: string;
+  secrets: string[];
+  /** The task whose agent asked (a row id and its title). */
+  asked_by: { id: string; title: string } | null;
+  why: string | null;
+  /** On in the file but not what a person approved: an agent turned it on
+   * or changed it, or someone edited it by hand. It doesn't run meanwhile;
+   * deny pauses it. */
+  changed: boolean;
+  /** An agent asked; `false`: someone wrote the file on, nobody asked. */
+  asked: boolean;
+  /** How long ago it asked (or the file changed), e.g. `5m`. */
+  age: string;
+  /** The schedule file as written: what approving turns on. */
+  text: string;
+  /** Sent back with the answer: a file changed since is refused. */
+  hash: string;
 }
 
 /** One of a task's pages (`tenx_core::pages::Page`). */
@@ -147,11 +189,16 @@ export interface TaskItem {
   locked: boolean;
   /** The pending secrets requests, each with the agent's reason. */
   wants: Wanted[];
+  /** Schedules its agent asked a person to turn on (`<workspace>/<name>`,
+   * oldest first): the row's "review", its menu and `u` open the approval
+   * form for the first (`u` unlocks secrets first). `A`/`D` stay the
+   * permission prompt's. */
+  asks?: string[];
   /** Its agent when it isn't plain Claude: `codex`, `pi`, or `→ <name>` for
    * a Claude session run as a Claude Code agent. */
   agent: string | null;
   age: string | null;
-  /** A scheduled run's chip: ⏰ and how it ended. */
+  /** A scheduled run's chip: ◷ and how it ended (the page draws ◷ as its clock icon). */
   run: Chip | null;
   /** Everything it links to, in display order: what `L` lists. */
   links: LinkView[];
@@ -304,6 +351,9 @@ export type ServerMessage =
   | { type: 'link'; action: 'open' | 'copy'; url: string; label: string }
   /** The column asked to unlock a task's secrets (`u`): the page opens its form. */
   | { type: 'unlock'; task: string }
+  /** The column asked to review a schedule an agent asked for (`u` on its
+   * task's row): the page opens its approval form. */
+  | { type: 'review'; id: string }
   /** Show this task (a row id), as a notification's tap does: the voice
    * assistant switched to the task it talks about (`tenx_focus_task`). */
   | { type: 'show_task'; task: string }

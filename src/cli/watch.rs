@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::workspace::{self, TaskStatus};
+use crate::workspace::{self, TaskStatus, Workspace};
 
 /// How often to resolve every task. Cheap enough (~5 ms) that the interval is
 /// set by how fast you want to hear, not by cost.
@@ -179,6 +179,9 @@ pub(crate) struct Attention {
     /// value for something that doesn't exist yet — a different action from
     /// releasing something already sealed.
     secrets_set: tenx_core::edge::Edges,
+    /// A schedule an agent added or asked to turn on, waiting for a person's
+    /// approval (`cli::schedule::pending_approvals`).
+    approvals: tenx_core::edge::Edges,
 }
 
 impl Attention {
@@ -190,6 +193,7 @@ impl Attention {
             blocked: tenx_core::edge::Edges::primed(keys(&snapshot.blocked), DEBOUNCE_POLLS),
             secrets: tenx_core::edge::Edges::primed(keys(&snapshot.secrets_pending), DEBOUNCE_POLLS),
             secrets_set: tenx_core::edge::Edges::primed(keys(&snapshot.secrets_pending_set), DEBOUNCE_POLLS),
+            approvals: tenx_core::edge::Edges::primed(keys(&snapshot.approvals), DEBOUNCE_POLLS),
         }
     }
 
@@ -200,6 +204,7 @@ impl Attention {
             (&mut self.blocked, &snapshot.blocked, "tenx — needs input"),
             (&mut self.secrets, &snapshot.secrets_pending, "tenx — secrets pending"),
             (&mut self.secrets_set, &snapshot.secrets_pending_set, "tenx — secret value needed"),
+            (&mut self.approvals, &snapshot.approvals, "tenx — schedule waits for approval"),
         ] {
             let keys: Vec<&str> = list.iter().map(|(k, _)| k.as_str()).collect();
             for key in edges.step(&keys) {
@@ -231,6 +236,10 @@ pub(crate) struct Note {
     /// A secrets request (release or value), which a front end answers with
     /// the unlock prompt rather than by switching to the task.
     pub(crate) secrets: bool,
+    /// A schedule waiting for approval, as `<workspace name>/<schedule>`:
+    /// then `task` is the schedule's title and `id`/`slug` name the task
+    /// that asked, if any. A front end answers it with the approval form.
+    pub(crate) approve: Option<String>,
 }
 
 /// A task with a live session as one resolve pass saw it — what tells a
@@ -280,6 +289,9 @@ pub(crate) struct Snapshot {
     /// separately from `secrets_pending` above: different marker file,
     /// different fulfillment action.
     secrets_pending_set: Vec<(String, Note)>,
+    /// Schedules waiting for a person's approval, keyed by workspace dir +
+    /// schedule name.
+    approvals: Vec<(String, Note)>,
     /// Background agents (`--bg`, any non-interactive kind) running under a
     /// task. The watcher gives each a pane in its task's window the first
     /// time it sees it.
@@ -345,7 +357,9 @@ pub(crate) fn resolve_all() -> Snapshot {
     let mut open_tasks = HashSet::new();
     let mut turns = Vec::new();
     let no_pane_paths = HashMap::new();
-    for ws in workspace::registered_workspaces() {
+    let workspaces = workspace::registered_workspaces();
+    let approvals = approval_notes(&workspaces);
+    for ws in workspaces {
         for task in ws.tasks().unwrap_or_default() {
             if windows.iter().any(|w| w.name == task.name && crate::tmux::window_owned_by(w, &no_pane_paths, &task.path)) {
                 open_tasks.insert(task.path.clone());
@@ -393,6 +407,7 @@ pub(crate) fn resolve_all() -> Snapshot {
                         slug: task.name.clone(),
                         status: state.status.token(),
                         secrets: false,
+                        approve: None,
                     },
                 ));
             }
@@ -409,6 +424,7 @@ pub(crate) fn resolve_all() -> Snapshot {
                         slug: task.name.clone(),
                         status: "secrets",
                         secrets: true,
+                        approve: None,
                     },
                 ));
             }
@@ -433,6 +449,7 @@ pub(crate) fn resolve_all() -> Snapshot {
                         slug: task.name.clone(),
                         status: "secrets",
                         secrets: true,
+                        approve: None,
                     },
                 ));
             }
@@ -466,6 +483,7 @@ pub(crate) fn resolve_all() -> Snapshot {
         blocked,
         secrets_pending,
         secrets_pending_set,
+        approvals,
         agents,
         live_targets,
         open_tasks: (!windows.is_empty()).then_some(open_tasks),
@@ -473,6 +491,39 @@ pub(crate) fn resolve_all() -> Snapshot {
         tasks: tasks.into_iter().map(|(_, v)| v).collect(),
         turns,
     }
+}
+
+/// Every schedule waiting for approval, as the notes its edge sends.
+fn approval_notes(workspaces: &[Workspace]) -> Vec<(String, Note)> {
+    crate::cli::schedule::pending_approvals(workspaces)
+        .into_iter()
+        .map(|p| {
+            let title = p.title.clone();
+            let id = p.request.task.clone().unwrap_or_default();
+            let slug = id.split_once('/').map(|(_, s)| s.to_string()).unwrap_or_default();
+            let when = tenx_core::schedule::when_label(&p.file);
+            let reason = match (&p.request.why, p.changed) {
+                (Some(why), _) => format!("schedule {when} · {why}"),
+                (None, true) => format!("schedule {when} · on in its file, but not as you approved it — off until you do"),
+                (None, false) => format!("schedule {when} · approve it to turn it on"),
+            };
+            (
+                // What it says too: changed again while it waits (not just a
+                // comment), it is a new edge and notifies again.
+                format!("{}/schedules/{}#{}", p.ws.dir.display(), p.name, tenx_core::schedule::content_hash(&p.file)),
+                Note {
+                    task: title,
+                    workspace: p.ws.config.name.clone(),
+                    reason: Some(reason),
+                    id,
+                    slug,
+                    status: "schedule",
+                    secrets: false,
+                    approve: Some(p.id.clone()),
+                },
+            )
+        })
+        .collect()
 }
 
 /// A task's own PRs and the other PRs it links to.
