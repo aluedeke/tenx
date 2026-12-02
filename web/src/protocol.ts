@@ -198,7 +198,7 @@ export interface TaskItem {
    * a Claude session run as a Claude Code agent. */
   agent: string | null;
   age: string | null;
-  /** A scheduled run's chip: ⏰ and how it ended. */
+  /** A scheduled run's chip: ◷ and how it ended (the page draws ◷ as its clock icon). */
   run: Chip | null;
   /** Everything it links to, in display order: what `L` lists. */
   links: LinkView[];

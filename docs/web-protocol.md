@@ -245,7 +245,7 @@ Everything is also reachable by pointer. A header runs across the page: `☰`
 overlay), then the current task (`view.current` — glyph, title, workspace,
 its reason chip; tapping it opens the column on that task with a `task`
 click), then `● next`, `+`, the notifications bell, the connection and `?`.
-A task's rows carry no link chips (only `run`, a scheduled run's ⏰ chip);
+A task's rows carry no link chips (only `run`, a scheduled run's chip, starting with ◷, which the page draws as its clock icon);
 `links` is everything the
 task links to: the header's ↗ (the current task's; inside ⋯ on the narrowest
 phones) and the column's `links` mode show it as a menu, or a bottom sheet on

@@ -2665,3 +2665,10 @@ details.wf-sec > summary {
 .pill-bad { color: var(--danger); border: 1px solid var(--danger); }
 .pill-merged { color: var(--accent); background: var(--chip-secrets-bg); }
 .pill-muted { color: var(--idle); background: var(--sel-bg); }
+
+/* The clock that marks a schedule and its runs (Clock.tsx), inline in text. */
+svg.clock {
+  display: inline-block;
+  vertical-align: -0.12em;
+  flex: none;
+}

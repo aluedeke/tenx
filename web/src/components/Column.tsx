@@ -16,6 +16,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import { PopupLayer, Slide, jobEntries, subEntries, taskEntries, useRowGestures, type Popup, type Reveal } from './RowActions';
 import type { Action, Click, ColumnView, Footer, FormOp, Item, JobItem, ModeView, SubItem, TaskItem } from '@/protocol';
 import { RenameForm, WebForms } from './WebForms';
+import { withClock } from './Clock';
 
 interface Props {
   view: ColumnView | null;
@@ -284,7 +285,7 @@ function ListItem({ item, first, ctl }: { item: Item; first: boolean; ctl: RowCt
     case 'header':
       return (
         <div className={first ? 'group' : 'group gap'} style={{ color: item.color }}>
-          <span>{item.label}</span>
+          <span>{withClock(item.label)}</span>
           {item.count != null && <span className="count">{item.count}</span>}
         </div>
       );
@@ -431,7 +432,7 @@ function TaskRow({ task, ctl }: { task: TaskItem; ctl: RowCtl }) {
     );
   if (task.age) pieces.push(<span key="age">{task.age}</span>);
   // A scheduled run's chip. No link chips: the sidebar lists the links.
-  if (task.run) pieces.push(<span key="run" style={{ color: task.run.fg }}>{task.run.label}</span>);
+  if (task.run) pieces.push(<span key="run" style={{ color: task.run.fg }}>{withClock(task.run.label)}</span>);
 
   const sel = task.selected && ctl.focused;
   // The delete prompt sits on the row it deletes (the selection).

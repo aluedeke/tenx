@@ -277,7 +277,7 @@ pub(crate) struct TaskItem {
     pub(crate) agent: Option<String>,
     /// How long it has rested (blocked, signaled and done rows only).
     pub(crate) age: Option<String>,
-    /// A scheduled run's chip: ⏰ and how it ended.
+    /// A scheduled run's chip: ◷ and how it ended.
     pub(crate) run: Option<Chip>,
     /// Everything it links to, in display order — what `L` lists.
     pub(crate) links: Vec<LinkView>,

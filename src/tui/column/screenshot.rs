@@ -835,14 +835,13 @@ mod runs_tab {
         );
         let screen = render(&mut c, 30).join("\n");
         assert!(screen.contains("Runs [1]"), "one ended run unread:\n{screen}");
-        // ⏰ is two cells wide, so the buffer holds it with a blank after.
         assert!(screen.contains("nightly-deps  2"), "{screen}");
         assert!(screen.contains("pr-sweep  1"), "{screen}");
         assert!(screen.contains("● done"), "{screen}");
         assert!(screen.contains("nothing to report"), "{screen}");
         let view = c.view();
         let json = serde_json::to_string(&view).unwrap();
-        assert!(json.contains("⏰ nightly-deps"), "the web view groups the same way");
+        assert!(json.contains("◷ nightly-deps"), "the web view groups the same way");
     }
 
     #[test]

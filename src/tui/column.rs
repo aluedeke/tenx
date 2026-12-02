@@ -759,7 +759,7 @@ impl Column {
     /// its section on Tasks, its schedule on Runs.
     fn row_header(&self, row: &Row) -> (String, &'static palette::Rgb) {
         match (&row.run, self.tab) {
-            (Some(run), Tab::Runs) => (format!("⏰ {}", run.schedule), &palette::ACCENT),
+            (Some(run), Tab::Runs) => (format!("{RUN_MARK} {}", run.schedule), &palette::ACCENT),
             _ => (row.section.label().to_string(), group_rgb(row.section)),
         }
     }
@@ -4144,13 +4144,18 @@ fn title_rgb(row: &Row, selected: bool, is_current: bool) -> &'static palette::R
 /// What a row wants from you, as chip text with its colours: the secrets it
 /// wants unlocked, else Claude Code's own waiting reason. `None` when it
 /// wants nothing.
-/// A scheduled run's chip: ⏰ and how it ended (or that it is going), with
+/// A scheduled run's chip: ◷ and how it ended (or that it is going), with
 /// a ● while it ended and hasn't been opened.
+/// What marks a scheduled run and its schedule: a clock, one cell wide in
+/// every terminal (an emoji is two, and out of tenx's style). The web page
+/// draws it as its line clock icon (`web/src/components/Clock.tsx`).
+pub(crate) const RUN_MARK: char = '◷';
+
 fn run_chip(row: &Row) -> Option<(String, &'static palette::Rgb)> {
     let run = row.run.as_ref()?;
     let unread = if run.unread() { "● " } else { "" };
     Some(match &run.outcome {
-        None => ("⏰ running".to_string(), &palette::MUTED),
+        None => (format!("{RUN_MARK} running"), &palette::MUTED),
         Some(o) => {
             let rgb = if run.unread() {
                 &palette::INFO
@@ -4159,7 +4164,7 @@ fn run_chip(row: &Row) -> Option<(String, &'static palette::Rgb)> {
             } else {
                 &palette::DANGER
             };
-            (format!("⏰ {unread}{}", o.label()), rgb)
+            (format!("{RUN_MARK} {unread}{}", o.label()), rgb)
         }
     })
 }
