@@ -143,7 +143,7 @@ export function App() {
   /** The task whose secrets form owns the column (the column's `u`). */
   const [secretsTask, setSecretsTask] = useState<string | null>(null);
   /** The schedule whose approval form owns the column: from a notification
-   * (`?approve=`) or the header's ⏰. */
+   * (`?approve=`) or the header's clock button. */
   const [approveId, setApproveId] = useState<string | null>(null);
   /** What a copied link says, for a moment. */
   const [linkNote, setLinkNote] = useState<string | null>(null);

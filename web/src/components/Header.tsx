@@ -151,7 +151,7 @@ export function Header(props: Props) {
               title={`${view.approvals.length === 1 ? 'a schedule waits' : `${view.approvals.length} schedules wait`} for your approval`}
               onClick={() => props.onApprovals(view.approvals[0].id)}
             >
-              <span>⏰</span>
+              <Icon d={CLOCK} />
               <span className="nlabel">approve{view.approvals.length > 1 ? ` ${view.approvals.length}` : ''}</span>
             </button>
           )}
@@ -388,6 +388,8 @@ function PauseIcon() {
   );
 }
 
+/** A clock: a schedule waits for your approval. */
+const CLOCK = ['M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z', 'M12 7v5l3 2'];
 const BELL = ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.94 1.94 0 0 0 3.4 0'];
 
 /** A line icon in the header's one style; `dots` draws ⋯. */

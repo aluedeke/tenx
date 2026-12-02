@@ -81,7 +81,7 @@ Two frame kinds:
 // the file's, and `asked` is false — with `asked_by`/`why` null — unless an agent also asked): `[{id, name, title, ws, ws_color, when, next,
 // prompt, target, repos, agent, agent_args, timeout, secrets, asked_by:
 // {id, title} | null, why, changed, asked, age, text, hash}]` — the page offers them with
-// the header's ⏰ and answers with `POST /schedules/answer`.
+// the header's clock button and answers with `POST /schedules/answer`.
 
 // With `patch=1`, every view after a socket's first is sent as what changed
 // since the one before (tenx-core/src/viewpatch.rs; the page's side is
