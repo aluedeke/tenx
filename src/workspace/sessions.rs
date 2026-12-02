@@ -236,9 +236,24 @@ pub fn sessions() -> Vec<Session> {
     let scope = pane_scope();
     let mut out = fold_parked(in_panes(out, &scope.pane_pids, &scope.tree));
     // A pause on background commands with none of them left running ends
-    // here (`tenx_core::status::settle_background`). One `ps` per such
-    // session, only while one is paused.
-    tenx_core::status::settle_background(&mut out, &|pid| runs_agent_shell(pid, &scope.tree));
+    // here (`tenx_core::status::settle_background`), only while an agent
+    // with child processes is paused. One fresh listing of every process for
+    // all of them — never a `ps -p <pids>`: macOS's `ps` takes up to a second
+    // for a list of pids, and this runs on every tick of every `tenx web`
+    // tab, ahead of the keys typed into it. A failed listing ends no pause.
+    let has_children = |pid: u32| scope.tree.iter().any(|(_, ppid)| *ppid == pid);
+    if out.iter().any(|s| tenx_core::status::waits_on_processes(s) && has_children(s.pid)) {
+        let listing = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,command="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| tenx_core::live::parse_ps_commands(&String::from_utf8_lossy(&o.stdout)));
+        tenx_core::status::settle_background(&mut out, &|pid| match &listing {
+            Some((tree, commands)) => tenx_core::status::runs_awaited_shell(pid, tree, commands),
+            None => true,
+        });
+    }
     // The window a session runs in names its task; its cwd wanders.
     for s in &mut out {
         s.task_dir = s.pane.as_ref().and_then(|p| scope.task_dirs.get(p).cloned());
@@ -461,21 +476,6 @@ fn transcript_tail(path: &Path) -> String {
 
 /// Enough for the lines after an interrupt: a few small bookkeeping entries.
 const TRANSCRIPT_TAIL: u64 = 64 * 1024;
-
-/// Whether agent `pid` runs a command of its own: a child process shaped like
-/// Claude Code's shell that isn't a `tenx service` (`tenx_core::status::is_awaited_shell`). A failed `ps`
-/// says yes, so a pause is never ended on a guess.
-fn runs_agent_shell(pid: u32, tree: &[(u32, u32)]) -> bool {
-    let children: Vec<String> = tree.iter().filter(|(_, ppid)| *ppid == pid).map(|(p, _)| p.to_string()).collect();
-    if children.is_empty() {
-        return false;
-    }
-    let Ok(out) = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &children.join(",")]).output() else {
-        return true;
-    };
-    // `ps` exits 1 when a listed pid has gone since the tree was read.
-    String::from_utf8_lossy(&out.stdout).lines().any(tenx_core::status::is_awaited_shell)
-}
 
 const SCOPE_TTL: Duration = Duration::from_secs(2);
 

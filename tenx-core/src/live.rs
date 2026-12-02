@@ -213,6 +213,29 @@ pub fn parse_ps(text: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// `ps -axww -o pid=,ppid=,command=` → the (pid, ppid) pairs, as
+/// [`parse_ps`], and each pid's command line (none when `ps` printed none).
+/// One full listing instead of a `ps -p a,b,c`: macOS's `ps` takes a few
+/// milliseconds for every process but up to a second for a list of several
+/// pids (measured on macOS 27).
+pub fn parse_ps_commands(text: &str) -> (Vec<(u32, u32)>, HashMap<u32, String>) {
+    let mut tree = Vec::new();
+    let mut commands = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some((pid, rest)) = line.split_once(char::is_whitespace) else { continue };
+        let rest = rest.trim_start();
+        let (ppid, command) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else { continue };
+        tree.push((pid, ppid));
+        let command = command.trim();
+        if !command.is_empty() {
+            commands.insert(pid, command.to_string());
+        }
+    }
+    (tree, commands)
+}
+
 /// Every pid that is one of `roots` or descends from one.
 pub fn descendants(roots: &[u32], tree: &[(u32, u32)]) -> HashSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -255,6 +278,16 @@ mod tests {
         assert_eq!(ports_for(&[100], &listeners, &tree), vec![3000, 8080]);
         assert!(ports_for(&[999], &listeners, &tree).is_empty());
         assert_eq!(parse_ps("  1     0\n  363     1\n"), vec![(1, 0), (363, 1)]);
+    }
+
+    #[test]
+    fn ps_commands_keep_the_whole_command_line() {
+        let text = "    1     0 /sbin/launchd\n  363     1 /bin/zsh -c  source a b  \n  400   363\nnot a line\n";
+        let (tree, commands) = parse_ps_commands(text);
+        assert_eq!(tree, vec![(1, 0), (363, 1), (400, 363)]);
+        assert_eq!(commands[&1], "/sbin/launchd");
+        assert_eq!(commands[&363], "/bin/zsh -c  source a b");
+        assert!(!commands.contains_key(&400));
     }
 
     #[test]
