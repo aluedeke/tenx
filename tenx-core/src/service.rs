@@ -235,15 +235,25 @@ impl RestartPlan {
 /// is reloaded (which moves it) even when the file needs no change.
 pub fn restart_plan(plist: &str, want: Option<&str>, loaded_in_old_domain: bool) -> RestartPlan {
     let moved_text = with_background_session(plist);
-    let moved = moved_text.is_some() || loaded_in_old_domain;
-    let text = moved_text.unwrap_or_else(|| plist.to_string());
-    let repoint = want.and_then(|want| Some((launchd_program(&text).filter(|have| have != want)?, want.to_string())));
-    let text = match &repoint {
-        Some((_, want)) => with_launchd_program(&text, want).unwrap_or(text),
-        None => text,
+    let text = moved_text.clone().unwrap_or_else(|| plist.to_string());
+    // Moved only into a domain that will take it: a file that doesn't end up
+    // saying Background (a list of session types) stays where it is.
+    let moved = says_background(&text) && (moved_text.is_some() || loaded_in_old_domain);
+    let repointed = want.and_then(|want| {
+        let have = launchd_program(&text).filter(|have| have != want)?;
+        Some(((have, want.to_string()), with_launchd_program(&text, want)?))
+    });
+    let (repoint, text) = match repointed {
+        Some((r, t)) => (Some(r), t),
+        None => (None, text),
     };
     let rewrite = (moved || repoint.is_some()).then_some(text);
     RestartPlan { rewrite, moved, repoint }
+}
+
+/// The plist's `LimitLoadToSessionType` is the single string `Background`.
+pub fn says_background(plist: &str) -> bool {
+    session_type_span(plist).is_some_and(|r| plist[r].trim() == "Background")
 }
 
 /// systemd's quoting for one word of `ExecStart=` / `Environment=`.
@@ -342,6 +352,9 @@ mod tests {
         let text = p.rewrite.unwrap();
         assert!(text.contains("<string>Background</string>"));
         assert_eq!(launchd_program(&text).as_deref(), Some("/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx"));
+        // A list of session types, loaded in the screen login's domain: not moved, the user domain would refuse it.
+        let list = old.replace("</dict>\n</plist>", "  <key>LimitLoadToSessionType</key>\n  <array><string>Aqua</string></array>\n</dict>\n</plist>");
+        assert_eq!(restart_plan(&list, None, true), RestartPlan { rewrite: None, moved: false, repoint: None });
     }
 
     #[test]

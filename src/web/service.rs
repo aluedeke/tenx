@@ -123,7 +123,10 @@ fn unload_from(domain: &str) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // Still there: loading a second copy would only fight it for the port.
-    bail!("could not unload {target}: {}", String::from_utf8_lossy(&out.stderr).trim())
+    bail!(
+        "could not unload {target} ({}): run `launchctl bootout {target}` at the Mac, then this again",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
 }
 
 /// launchd has the service loaded in `domain`.
@@ -229,10 +232,19 @@ pub fn restart() -> Result<()> {
         // on the same reload.
         let want = homebrew_program().map(|p| p.to_string_lossy().into_owned());
         let plan = service::restart_plan(&text, want.as_deref(), loaded_in(&service::old_launchd_domain(uid()))?);
-        if let Some(text) = &plan.rewrite {
-            write(&path, text)?;
+        if let Some(new) = &plan.rewrite {
+            write(&path, new)?;
             write_loader(&path)?;
-            reload_plist(&path)?;
+            if let Err(e) = reload_plist(&path) {
+                // Don't leave it stopped: the file as it was, loaded where it
+                // ran before (a plain restart there, if it still runs).
+                write(&path, &text)?;
+                let old = service::old_launchd_domain(uid());
+                if plan.moved && !loaded_in(&old)? && !loaded_in(&domain())? {
+                    let _ = run(Command::new("launchctl").args(["bootstrap", &old]).arg(&path));
+                }
+                return Err(e.context("tenx web service restart: left as it was"));
+            }
             if plan.moved {
                 println!("moved tenx web to launchd's user domain (the screen login's ends with a logout or a WindowServer crash)");
             }
@@ -265,8 +277,9 @@ pub fn restart() -> Result<()> {
 pub fn uninstall() -> Result<()> {
     if cfg!(target_os = "macos") {
         let path = plist_path()?;
-        unload_from(&service::old_launchd_domain(uid()))?;
-        unload_from(&domain())?;
+        // The files go even when an unload fails, or the loader would load
+        // the service again at the next login; the failure is reported last.
+        let unloaded = unload_from(&service::old_launchd_domain(uid())).and_then(|()| unload_from(&domain()));
         // The loader ran at login and is done; take it out of the screen
         // login's domain with its file (fails harmlessly when it isn't there).
         let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LOADER_LABEL}", service::old_launchd_domain(uid()))]));
@@ -280,6 +293,7 @@ pub fn uninstall() -> Result<()> {
         } else {
             println!("not installed");
         }
+        unloaded?;
     } else {
         let path = systemd_path()?;
         let _ = run(Command::new("systemctl").args(["--user", "disable", "--now", SYSTEMD_NAME]));
@@ -304,7 +318,7 @@ pub fn status() -> Result<()> {
         let out = run(Command::new("launchctl").args(["print", &format!("{}/{LABEL}", domain())]))?;
         if !out.status.success() {
             let old = format!("{}/{LABEL}", service::old_launchd_domain(uid()));
-            if run(Command::new("launchctl").args(["print", &old]))?.status.success() {
+            if loaded_in(&service::old_launchd_domain(uid()))? {
                 println!("installed ({}), running in {old}, which a logout ends: `tenx web service restart` moves it", path.display());
             } else {
                 println!("installed ({}) but not loaded", path.display());
