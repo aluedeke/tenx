@@ -1624,6 +1624,24 @@ a:hover {
   color: var(--text);
   font-size: 11.5px;
 }
+/* A schedule's prompt and agent arguments, as written (ScheduleApproval). */
+.wf-pre {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--key-bg);
+  color: var(--bright);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+}
+details.wf-sec > summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
 .wf-pasterow {
   display: flex;
   gap: 6px;

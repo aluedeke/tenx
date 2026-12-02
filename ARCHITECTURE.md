@@ -126,7 +126,7 @@ A schedule is a file, `<workspace>/schedules/<name>.toml` (`tenx_core::schedule:
 - `settle` ends a running run from its task's resolved state (Done after the run started, an agent that exited, or one that never registered); `stop_step` steps it to its timeout: the interrupt key (Escape, for all three agents), then, for a run in its own task, closing the window as sweep does. Each ended run and each skipped slot is a line of `.state/<name>.jsonl`.
 - `prunable` picks old runs past `keep_ok`/`keep_failed`; the binary deletes only those with nothing to lose (no uncommitted change, no commit not on a remote, no open PR).
 
-Runs are hidden from the Tasks tab, the status bar's corner and `task list` unless they need you (`Row::hidden_from_tasks`); the column's Runs tab lists the same rows, grouped by schedule. A schedule added without a terminal (by an agent) is written paused, and resuming needs one.
+Runs are hidden from the Tasks tab, the status bar's corner and `task list` unless they need you (`Row::hidden_from_tasks`); the column's Runs tab lists the same rows, grouped by schedule. A schedule added without a terminal (by an agent) is written paused with an approval request beside it (`.state/<name>.approval.json`, `tenx_core::schedule::ApprovalRequest`); a person approves or denies it in `tenx web` — the header's ⏰, the push notification, the form `web/src/components/ScheduleApproval.tsx` over `POST /schedules/answer` — or resumes it in a terminal. An agent's `resume` asks instead of turning it on.
 
 ## Task lifecycle
 

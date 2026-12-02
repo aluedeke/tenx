@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -42,6 +42,7 @@ pub(super) async fn serve(listener: std::net::TcpListener, app: Arc<App>) -> Res
         .route("/clipboard/set", post(clipboard_set).layer(DefaultBodyLimit::max(web::PASTE_MAX_BYTES)))
         .route("/secrets", post(secrets_sitting))
         .route("/secrets/answer", post(secrets_answer).layer(DefaultBodyLimit::max(web::SECRETS_MAX_BYTES)))
+        .route("/schedules/answer", post(schedule_answer).layer(DefaultBodyLimit::max(4096)))
         .route("/speak", post(speak))
         .route("/speak/audio", post(speak_audio).layer(DefaultBodyLimit::max(web::SPEAK_MAX_BYTES)))
         .route("/transcribe", post(transcribe).layer(DefaultBodyLimit::max(web::STT_MAX_BYTES)))
@@ -327,6 +328,57 @@ async fn secrets_answer(State(app): State<Arc<App>>, Query(q): Query<WsQuery>, h
     };
     match tokio::task::spawn_blocking(move || super::secrets::answer(&task, answer)).await {
         Ok(Ok(answered)) => json(serde_json::to_value(answered).unwrap_or_default()),
+        Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `POST /schedules/answer`: a person's answer to a schedule waiting for
+/// approval, JSON `{id, answer: "approve" | "deny", hash}` — `id` is
+/// `<workspace>/<schedule>`, `hash` the `hash` of the text the page showed.
+/// `{"ok": true}`; `409` with the reason when it was answered already or the
+/// file changed since. The cookie and the page's `Origin`, never the MCP
+/// token: an agent must not approve its own schedule.
+async fn schedule_answer(
+    State(app): State<Arc<App>>,
+    Query(q): Query<WsQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(refused) = authorize(&app, &q, &headers) {
+        return *refused;
+    }
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        id: String,
+        answer: tenx_core::schedule::ApprovalAnswer,
+        hash: String,
+    }
+    let Ok(a) = serde_json::from_slice::<Answer>(&body) else {
+        return (StatusCode::BAD_REQUEST, "not an answer").into_response();
+    };
+    let Some((ws_name, name)) =
+        a.id.split_once('/')
+            .map(|(w, n)| (w.to_string(), n.to_string()))
+    else {
+        return (StatusCode::BAD_REQUEST, "id is <workspace>/<schedule>").into_response();
+    };
+    // A schedule's name is a slug (`tenx schedule add`): anything else, a
+    // `..` included, names no schedule and never becomes a path.
+    if name.is_empty() || crate::workspace::slugify(&name) != name {
+        return (StatusCode::BAD_REQUEST, "no such schedule").into_response();
+    }
+    let done = tokio::task::spawn_blocking(move || -> Result<Result<(), String>> {
+        let ws = crate::workspace::registered_workspaces()
+            .into_iter()
+            .find(|w| w.config.name == ws_name)
+            .with_context(|| format!("no workspace {ws_name:?}"))?;
+        Ok(crate::cli::schedule::answer_approval(&ws, &name, a.answer, &a.hash)?.map_err(|e| e.to_string()))
+    })
+    .await;
+    match done {
+        Ok(Ok(Ok(()))) => json(serde_json::json!({ "ok": true })),
+        Ok(Ok(Err(refused))) => (StatusCode::CONFLICT, refused).into_response(),
         Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }

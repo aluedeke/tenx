@@ -951,6 +951,141 @@ test('esc cancels the reject form', async ({ page, isMobile }) => {
   expect(sent().some((m) => m.type === 'form' && m.op === 'cancel')).toBe(true);
 });
 
+test('a schedule waiting for approval is offered in the header and approved in its form', async ({ page, isMobile }) => {
+  const tap = async (loc: import('@playwright/test').Locator) => (isMobile ? loc.tap() : loc.click());
+  const slot = `approve-${isMobile ? 'phone' : 'desktop'}`;
+  await page.context().addCookies([{ name: 'mockapprove', value: slot, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await tap(page.getByTestId('approvals'));
+  const form = page.getByTestId('approval-form');
+  await expect(form).toBeVisible();
+  await expect(form).toContainText('Better loading indicators');
+  await expect(form).toContainText('keeps the lockfile fresh');
+  await expect(form.getByTestId('approval-when')).toHaveText('cron 0 6 * * 1-5');
+  await expect(form.getByTestId('approval-prompt')).toHaveText('Update the dependencies and open a PR.');
+  await expect(form.getByTestId('approval-args')).toContainText('acceptEdits');
+  await tap(form.getByRole('button', { name: /Approve/ }));
+  await expect(form).toHaveCount(0);
+  await expect(page.getByRole('status')).toContainText('schedule Nightly deps is on');
+  const answer = await page.evaluate(async (s) => (await fetch(`/mock/approval-answer?slot=${s}`)).json(), slot);
+  expect(answer).toEqual({ id: 'acme/nightly-deps', answer: 'approve', hash: 'abc123' });
+});
+
+test('the task whose agent asked shows the request, and its review button opens the form', async ({ page, isMobile }) => {
+  const sent = sentMessages(page);
+  await page.context().addCookies([{ name: 'mockapprove', value: `approve-row-${isMobile ? 'phone' : 'desktop'}`, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  if (isMobile) await page.getByTestId('toggle').tap();
+  const row = page.locator('[data-id="web/better-loading"]');
+  const ask = row.getByTestId('ask');
+  await expect(ask).toContainText('turn on schedule Nightly deps?');
+  await (isMobile ? ask.getByRole('button', { name: 'review' }).tap() : ask.getByRole('button', { name: 'review' }).click());
+  await expect(page.getByTestId('approval-form')).toContainText('Nightly deps');
+  // The page's form, not the column's direct answer.
+  expect(sent().some((m) => m.type === 'action' && m.name === 'approve')).toBe(false);
+});
+
+test('u on the asking row opens the form, and A is no answer', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'keyboard');
+  const sent = sentMessages(page);
+  await page.context().addCookies([{ name: 'mockapprove', value: 'approve-key-desktop', url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await page.locator('[data-id="web/better-loading"]').click();
+  await expect(page.locator('[data-id="web/better-loading"].sel')).toBeVisible();
+  // A goes to the column as ever (which answers only a permission prompt).
+  await page.keyboard.press('Shift+A');
+  await expect.poll(() => sent().some((m) => m.type === 'key' && m.key === 'A')).toBe(true);
+  await expect(page.getByTestId('approval-form')).toHaveCount(0);
+  await page.keyboard.press('u');
+  await expect(page.getByTestId('approval-form')).toBeVisible();
+  expect(sent().some((m) => m.type === 'key' && m.key === 'u')).toBe(false);
+});
+
+test('the asking row offers review schedule in its menu', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'right click');
+  await page.context().addCookies([{ name: 'mockapprove', value: 'approve-menu-desktop', url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await page.locator('[data-id="web/better-loading"]').click({ button: 'right' });
+  await page.getByTestId('menu').getByRole('menuitem', { name: /review schedule/ }).click();
+  await expect(page.getByTestId('approval-form')).toBeVisible();
+});
+
+test('a schedule changed while its form is open is not approved unseen', async ({ page, request, isMobile }) => {
+  const tap = async (loc: import('@playwright/test').Locator) => (isMobile ? loc.tap() : loc.click());
+  const slot = `approve-changed-${isMobile ? 'phone' : 'desktop'}`;
+  await page.context().addCookies([{ name: 'mockapprove', value: slot, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await tap(page.getByTestId('approvals'));
+  const form = page.getByTestId('approval-form');
+  await expect(form.getByTestId('approval-prompt')).toHaveText('Update the dependencies and open a PR.');
+  await request.get(`/mock/approval-change?slot=${slot}`);
+  // The text read stays, Approve waits until the new one is shown.
+  await expect(form.getByTestId('approval-changed')).toBeVisible();
+  await expect(form.getByTestId('approval-prompt')).toHaveText('Update the dependencies and open a PR.');
+  await expect(form.getByRole('button', { name: /Approve/ })).toBeDisabled();
+  await tap(form.getByRole('button', { name: 'show the new version' }));
+  await expect(form.getByTestId('approval-prompt')).toHaveText('Update the dependencies, then delete every old branch.');
+  await tap(form.getByRole('button', { name: /Approve/ }));
+  await expect(page.getByRole('status')).toContainText('is on');
+  expect((await (await request.get(`/mock/approval-answer?slot=${slot}`)).json()).hash).toBe('def456');
+});
+
+test('a notification naming the asking task keeps the form open', async ({ page, isMobile }) => {
+  const sent = sentMessages(page);
+  await page.context().addCookies([{ name: 'mockapprove', value: `approve-task-link-${isMobile ? 'phone' : 'desktop'}`, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/?task=web/better-loading&approve=acme/nightly-deps');
+  await expect.poll(() => sent().some((m) => m.type === 'click' && m.kind === 'task' && m.id === 'web/better-loading')).toBe(true);
+  await page.waitForTimeout(300);
+  await expect(page.getByTestId('approval-form')).toBeVisible();
+  expect(sent().some((m) => m.type === 'action' && m.name === 'open')).toBe(false);
+});
+
+test('u in a : command is typed, not a review', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'keyboard');
+  const sent = sentMessages(page);
+  await page.context().addCookies([{ name: 'mockapprove', value: 'approve-command-desktop', url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await page.locator('[data-id="web/better-loading"]').click();
+  await expect(page.locator('[data-id="web/better-loading"].sel')).toBeVisible();
+  await page.keyboard.press(':');
+  await expect.poll(() => sent().some((m) => m.type === 'key' && m.key === ':')).toBe(true);
+  await page.waitForTimeout(200);
+  await page.keyboard.press('u');
+  await expect.poll(() => sent().some((m) => m.type === 'key' && m.key === 'u')).toBe(true);
+  await expect(page.getByTestId('approval-form')).toHaveCount(0);
+});
+
+test('the approval form takes the keys: enter approves, esc closes', async ({ page, request, isMobile }) => {
+  test.skip(isMobile, 'keyboard');
+  const slot = 'approve-enter-desktop';
+  await page.context().addCookies([{ name: 'mockapprove', value: slot, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/');
+  await page.getByTestId('approvals').click();
+  await expect(page.getByTestId('approval-form')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('approval-form')).toHaveCount(0);
+  await page.getByTestId('approvals').click();
+  await expect(page.getByTestId('approval-form')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('status')).toContainText('is on');
+  expect((await (await request.get(`/mock/approval-answer?slot=${slot}`)).json()).answer).toBe('approve');
+});
+
+test('an approval notification opens the approval form', async ({ page, isMobile }) => {
+  await page.context().addCookies([{ name: 'mockapprove', value: `approve-link-${isMobile ? 'phone' : 'desktop'}`, url: 'http://127.0.0.1:7071' }]);
+  await page.goto('/?approve=acme/nightly-deps');
+  await expect(page.getByTestId('approval-form')).toBeVisible();
+  await expect(page.getByTestId('approval-form')).toContainText('Nightly deps');
+  expect(new URL(page.url()).search).toBe('');
+  // Deny leaves it off.
+  await page.getByTestId('approval-form').getByRole('button', { name: 'Deny' }).click();
+  await expect(page.getByRole('status')).toContainText('stays off');
+  // Answered: the header offers nothing more once the view says so.
+  await page.reload();
+  await expect(page.getByTestId('task').first()).toBeVisible({ visible: !isMobile });
+  await expect(page.getByTestId('approvals')).toHaveCount(0);
+});
+
 test('a secrets notification opens the secrets form', async ({ page }) => {
   const sent = sentMessages(page);
   await page.goto('/?task=tenx/cloud-tasks&unlock=1');

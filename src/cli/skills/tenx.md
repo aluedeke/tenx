@@ -116,7 +116,7 @@ A schedule runs a prompt in the workspace on a timetable. Each run is a fresh ta
 - **Unattended**: nobody may be there to answer a permission prompt. Give the agent what it needs with `--agent-args`, or every run stops at its first prompt until its timeout.
 - **Timeout**: a run is stopped after `--timeout` (default `1h`), time waiting for a person included: the agent is interrupted, and a run's own window is closed 30 s later. Nothing on disk is deleted.
 - **Secrets**: a new task never has secrets released (that takes a person typing a passphrase). A schedule that needs some must use `--task <slug>` and `--secret NAME`; the run is skipped while the name isn't released in that task.
-- **Created by you, it starts paused.** `tenx schedule add` from your Bash tool writes the schedule paused; a person turns it on with `tenx schedule resume <name>` in a terminal. A schedule is workspace-level state: ask the user before adding one.
+- **Created by you, it starts paused and asks for approval.** `tenx schedule add` from your Bash tool writes the schedule paused and asks a person to approve it: they get a notification and approve or deny it in tenx web or the tenx app (or run `tenx schedule resume <name>` in a terminal). Say what it is for with `--why "…"`. For a schedule that is paused already, `tenx schedule resume <name> --why "…"` asks the same way — it never turns it on itself. Don't tell the user to run a command: tell them it waits for their approval. A schedule is workspace-level state: ask the user before adding one.
 
 **Inside a run** (the prompt says "This is a scheduled run of …"): do the job, and if you find nothing that needs a person's attention, run `tenx schedule quiet` before you finish — the run is then filed as "nothing to report" instead of shown as unread.
 
@@ -162,8 +162,8 @@ Don't notify unasked: tenx already notifies when you wait on a permission or a s
     tenx schedule add <name> --cron "…" --prompt "…"   a scheduled task (see above)
     tenx schedule list         every schedule: next run, last outcome
     tenx schedule runs [name]  runs, newest first (--json)
-    tenx schedule run <name>   start a run now, to try a schedule out
-    tenx schedule pause <name> stop starting runs (--all); resume needs a person
+    tenx schedule run <name>   start a run now, to try a schedule out (only one a person turned on)
+    tenx schedule pause <name> stop starting runs (--all); resume from you asks a person
     tenx schedule quiet        inside a run: nothing to report
     tenx schedule promote      inside a run: make it a normal task
     tenx secrets need <n>… --why "…"   ask for credentials and wait (see Secrets above)

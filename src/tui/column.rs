@@ -531,6 +531,11 @@ pub(crate) struct Column {
     pages_read: Option<PagesRead>,
     /// When the slow inputs (tmux, per-task cache files) were last re-read.
     slow_refreshed: Option<Instant>,
+    /// Schedules waiting for a person's approval, re-read with the slow
+    /// inputs: `tenx web`'s page offers them (`ColumnView::approvals`).
+    pub(crate) approvals: Vec<crate::cli::schedule::Pending>,
+    /// `approvals` as `ColumnView::approvals` lists them (`set_approvals`).
+    approval_views: Vec<view::ApprovalView>,
 }
 
 /// `Column::pages_read`: the task directory, the file's time and length
@@ -735,6 +740,8 @@ impl Column {
             pages: Default::default(),
             pages_read: None,
             slow_refreshed: None,
+            approvals: Vec::new(),
+            approval_views: Vec::new(),
         }
     }
 
@@ -825,7 +832,10 @@ impl Column {
         // change newest first (`tenx_core::column::compare`).
         let sessions = workspace::sessions::sessions();
         self.refresh_windows();
-        let rows = snapshot::rows(&self.workspaces, &sessions, &self.windows);
+        if !self.offline {
+            self.approvals = crate::cli::schedule::pending_approvals(&self.workspaces);
+        }
+        let rows = snapshot::rows(&self.workspaces, &sessions, &self.windows, &self.approvals);
         self.name_ghosts();
         // A task a job is still building has a directory only once the worker
         // gets that far, so carry its ghost row across the rebuild — but only
@@ -837,9 +847,18 @@ impl Column {
         let mut rows = rows;
         rows.extend(ghosts);
         self.rows = rows;
+        // The views name the asking task by its row's title: after the rows.
+        self.approval_views = self.build_approval_views();
         self.sort_rows();
         self.apply_filter();
         self.read_current();
+    }
+
+    /// The schedules waiting for approval, and their views for `tenx web`,
+    /// built here (every slow refresh) rather than on every frame.
+    fn set_approvals(&mut self, approvals: Vec<crate::cli::schedule::Pending>) {
+        self.approvals = approvals;
+        self.approval_views = self.build_approval_views();
     }
 
     fn sort_rows(&mut self) {
@@ -861,6 +880,9 @@ impl Column {
         let slow = self.slow_refreshed.is_none_or(|t| t.elapsed() >= SLOW_REFRESH);
         if slow {
             self.refresh_windows();
+            if !self.offline {
+                self.set_approvals(crate::cli::schedule::pending_approvals(&self.workspaces));
+            }
             // A workspace registered from outside (`tenx init`, or `tenx`
             // run inside an unregistered workspace) has tasks this column
             // has never scanned: reload the list, then rebuild. One
@@ -886,6 +908,16 @@ impl Column {
             // the task moves into or out of SECRETS PENDING in every client —
             // the row's frozen queue fields never update on their own.
             if self.rows.iter().any(|r| r.secrets_changed_on_disk()) {
+                self.tidy();
+                return;
+            }
+            // A schedule an agent asked to turn on, or one answered since:
+            // the asking task moves into or out of WAITING FOR INPUT.
+            if !self.offline
+                && self.rows.iter().any(|r| {
+                    !r.pending && r.asks != snapshot::asks_of(&self.approvals, &r.ws_name, &r.slug)
+                })
+            {
                 self.tidy();
                 return;
             }
@@ -1936,6 +1968,23 @@ impl Column {
         let Some(row) = self.selected_row() else {
             return;
         };
+        // A row with secrets shows those, not the schedule: `A` there turns
+        // on nothing the person can see.
+        if !self.selected_answerable() && !row.asks.is_empty() && !self.selected_has_secrets() {
+            // `tenx web` answers a schedule only in its form, after the
+            // schedule was read; `u` opens it there.
+            if self.draws_tabs() {
+                self.status_msg = Some("u reviews the schedule".into());
+            } else if self.offline {
+                // The demo: answered by fiat, nothing on disk is touched.
+                let i = self.filtered[self.selected];
+                self.rows[i].asks.clear();
+                self.status_msg = Some(format!("{} the schedule", answer.verb()));
+            } else {
+                self.answer_schedule(answer);
+            }
+            return;
+        }
         if self.offline {
             // The demo: the dialog is answered by fiat, and the task is
             // working again.
@@ -1952,6 +2001,48 @@ impl Column {
             Err(e) => e.to_string(),
         });
         self.refresh_statuses();
+    }
+
+    /// `A` / `D` on a row whose agent asked for a schedule to be turned on
+    /// (and no permission prompt, which goes first): approve or deny the
+    /// oldest request, the file as it is now — what `tenx schedule resume`
+    /// in a terminal does. `tenx web`'s page opens the approval form instead
+    /// of sending these keys, so a person there reads the schedule first.
+    fn answer_schedule(&mut self, answer: tenx_core::dialog::Answer) {
+        let Some(ask) = self.selected_row().and_then(|r| r.asks.first().cloned()) else {
+            return;
+        };
+        let found = self
+            .approvals
+            .iter()
+            .find(|p| p.id == ask.id)
+            .cloned();
+        let Some(p) = found else {
+            self.status_msg = Some(format!(
+                "schedule '{}' waits for approval no more",
+                ask.title
+            ));
+            self.tidy();
+            return;
+        };
+        let (verb, choice) = match answer {
+            tenx_core::dialog::Answer::Yes => {
+                ("turned on", tenx_core::schedule::ApprovalAnswer::Approve)
+            }
+            tenx_core::dialog::Answer::No => {
+                ("left off", tenx_core::schedule::ApprovalAnswer::Deny)
+            }
+        };
+        let hash = p.hash.clone();
+        self.status_msg = Some(
+            match crate::cli::schedule::answer_approval(&p.ws, &p.name, choice, &hash) {
+                Ok(Ok(())) => format!("schedule '{}' {verb}", ask.title),
+                Ok(Err(refused)) => refused.to_string(),
+                Err(e) => format!("{e:#}"),
+            },
+        );
+        // `tidy` rebuilds the rows, which reads the requests again.
+        self.tidy();
     }
 
     /// `D` / `:deny`: a permission prompt is what blocks the agent now, so it
@@ -2468,6 +2559,7 @@ impl Column {
                 agent: form.agent.unwrap_or_else(|| crate::agent::agent_for(ws, &ws.dir.join("tasks").join(&slug))),
                 secrets_pending: vec![],
                 secrets_pending_set: vec![],
+                asks: vec![],
                 secrets_why: vec![],
                 claude_agent: None,
                 section: TaskStatus::Working.group(),
@@ -2661,6 +2753,7 @@ impl Column {
             agent: agent.unwrap_or_else(|| crate::agent::agent_for(ws, &path)),
             secrets_pending: vec![],
             secrets_pending_set: vec![],
+            asks: vec![],
             secrets_why: vec![],
                 claude_agent: None,
             section: TaskStatus::Working.group(),
@@ -3223,7 +3316,13 @@ impl Column {
             return;
         };
         if r.secrets_pending.is_empty() && r.secrets_pending_set.is_empty() {
-            self.status_msg = Some("no pending secrets for this task".into());
+            // `u` reviews whatever the task asks for. A schedule has no form
+            // in the terminal (`tenx web` opens its own on `u`): say how.
+            self.status_msg = Some(match r.asks.first() {
+                Some(ask) if !self.draws_tabs() => format!("A turns schedule '{}' on, D leaves it off", ask.title),
+                Some(_) => "review the schedule in its form".into(),
+                None => "nothing to review for this task".into(),
+            });
             return;
         }
         self.pending_unlock = Some((r.ws_idx, r.slug.clone()));
@@ -3254,6 +3353,17 @@ impl Column {
             Err(e) => e.to_string(),
         });
         self.rebuild_rows();
+    }
+
+    /// The selected row's agent asked for a schedule to be turned on.
+    pub(super) fn selected_asks(&self) -> bool {
+        self.selected_row().is_some_and(|r| !r.asks.is_empty())
+    }
+
+    /// Whether this column is a `tenx web` tab's, whose page draws its own
+    /// forms (the schedule approval among them).
+    pub(super) fn in_web(&self) -> bool {
+        self.draws_tabs()
     }
 
     pub(super) fn selected_has_secrets(&self) -> bool {
@@ -3803,7 +3913,7 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("n", "next task that needs you"),
             ("A D", "approve / deny permission"),
             ("D", "reject pending secrets"),
-            ("u", "unlock pending secrets"),
+            ("u", "review secrets / schedule"),
             ("^n", "new task"),
             ("^⇧n", "quick task: prompt first"),
             ("r", "rename"),
@@ -4065,7 +4175,22 @@ fn row_reason(row: &Row) -> Option<(String, &'static palette::Rgb, &'static pale
             .cloned()
             .chain(row.secrets_pending_set.iter().map(|n| format!("{n} (needs value)")))
             .collect();
-        Some((format!("wants {}", wants.join(", ")), &palette::ACCENT, &palette::CHIP_SECRETS_BG))
+        Some((
+            format!("wants {}", wants.join(", ")),
+            &palette::ACCENT,
+            &palette::CHIP_SECRETS_BG,
+        ))
+    } else if let Some(ask) = row.asks.first() {
+        let more = if row.asks.len() > 1 {
+            format!(" +{}", row.asks.len() - 1)
+        } else {
+            String::new()
+        };
+        Some((
+            format!("⏰ turn on schedule {}?{more}", ask.title),
+            &palette::WARN,
+            &palette::CHIP_INPUT_BG,
+        ))
     } else {
         row.waiting_for.as_deref().map(|r| (r.to_string(), &palette::WARN, &palette::CHIP_INPUT_BG))
     }
@@ -4698,6 +4823,64 @@ mod tests {
     /// bell, the secrets request — skipping done, working and idle rows,
     /// and the column shows the task it lands on. `:next` does the same
     /// from the search field, starting at the top.
+    #[test]
+    fn a_task_whose_agent_asked_for_a_schedule_says_so_and_needs_you() {
+        let mut c = screenshot::fixture_column();
+        c.offline = true;
+        let i = c
+            .rows
+            .iter()
+            .position(|r| r.status == TaskStatus::Working && r.secrets_pending.is_empty())
+            .unwrap();
+        c.rows[i].asks = vec![crate::snapshot::Ask {
+            id: "acme/nightly".into(),
+            title: "Nightly deps".into(),
+        }];
+        let row = &c.rows[i];
+        assert!(row.needs_you());
+        assert_eq!(row.live_section(), tenx_core::status::TaskGroup::Waiting);
+        assert_eq!(
+            row_reason(row).unwrap().0,
+            "⏰ turn on schedule Nightly deps?"
+        );
+        c.rows[i].asks.push(crate::snapshot::Ask {
+            id: "acme/weekly".into(),
+            title: "weekly".into(),
+        });
+        assert_eq!(
+            row_reason(&c.rows[i]).unwrap().0,
+            "⏰ turn on schedule Nightly deps? +1"
+        );
+    }
+
+    #[test]
+    fn u_reviews_a_schedule_request_and_the_web_answers_only_in_its_form() {
+        let mut c = screenshot::fixture_column();
+        c.offline = true;
+        let i = c
+            .rows
+            .iter()
+            .position(|r| r.status == TaskStatus::Working && r.secrets_pending.is_empty())
+            .unwrap();
+        c.rows[i].asks = vec![crate::snapshot::Ask {
+            id: "acme/nightly".into(),
+            title: "Nightly deps".into(),
+        }];
+        let at = c.filtered.iter().position(|&f| f == i).unwrap();
+        c.set_cur_sel(at);
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+
+        // The terminal: `u` says which keys answer, nothing is unlocked.
+        c.handle_key(key('u')).unwrap();
+        assert_eq!(c.status_msg.as_deref(), Some("A turns schedule 'Nightly deps' on, D leaves it off"));
+        assert!(c.pending_unlock.is_none());
+
+        // `tenx web`: A answers nothing; the page's form is the only answer.
+        c.session = "tenx-web-1".into();
+        c.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)).unwrap();
+        assert_eq!(c.status_msg.as_deref(), Some("u reviews the schedule"));
+    }
+
     #[test]
     fn arrows_walk_through_a_tasks_subagents() {
         let mut c = screenshot::fixture_column();

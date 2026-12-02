@@ -572,8 +572,151 @@ pub fn prunable(runs: &[RunSummary], keep_ok: usize, keep_failed: usize) -> Vec<
     out
 }
 
+// ── Approval ─────────────────────────────────────────────────────────────────
+
+/// An agent's request that a person turns a schedule on. An agent can add a
+/// schedule but not start it: `tenx schedule add` without a terminal writes
+/// the file paused and this request beside it, in
+/// `schedules/.state/<name>.approval.json`. A person answers it in `tenx web`
+/// (the page and the iOS app) or with `tenx schedule resume` in a terminal.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ApprovalRequest {
+    pub requested: Timestamp,
+    /// The task whose agent asked, as a column row's id:
+    /// `<workspace name>/<slug>`. `None` when it asked from outside a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// What the agent said the schedule is for (`--why`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// A person's answer to an `ApprovalRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalAnswer {
+    /// Turn the schedule on.
+    Approve,
+    /// Leave it paused and drop the request.
+    Deny,
+}
+
+/// Why an answer was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalRefusal {
+    /// No request is waiting: answered elsewhere, removed, or turned on by hand.
+    NotPending,
+    /// The file changed after the person read it: approving it would turn on
+    /// something they never saw.
+    Changed,
+}
+
+impl std::fmt::Display for ApprovalRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ApprovalRefusal::NotPending => "nothing waits for approval any more",
+            ApprovalRefusal::Changed => "the schedule changed since you read it — read it again",
+        })
+    }
+}
+
+/// The file's text with its top-level `paused = true` turned into `paused =
+/// false`, every other byte as written (comments and layout kept) — `None`
+/// when there is no such line before the first table, and the caller writes
+/// the parsed file instead.
+pub fn turned_on(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut done = false;
+    let mut in_table = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            in_table = true;
+        }
+        if !done && !in_table {
+            if let Some(rest) = t.strip_prefix("paused") {
+                let rest = rest.trim_start();
+                if let Some(value) = rest.strip_prefix('=') {
+                    let value = value.trim_start();
+                    if let Some(after) = value.strip_prefix("true") {
+                        if after.trim_start().is_empty() || after.trim_start().starts_with('#') {
+                            let indent = &line[..line.len() - t.len()];
+                            out.push_str(indent);
+                            out.push_str("paused = false");
+                            out.push_str(after);
+                            done = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    done.then_some(out)
+}
+
+/// What names a schedule file's text, so an answer can say which version it
+/// is for: the start of its SHA-256, as hex.
+pub fn file_hash(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A request waits only while its schedule is still paused: a schedule a
+/// person turned on some other way (`resume`, an edit) has its answer.
+pub fn approval_pending(request: Option<&ApprovalRequest>, paused: bool) -> bool {
+    request.is_some() && paused
+}
+
+/// Whether `tenx schedule run` may start a run now. A person (at a
+/// terminal) may try any schedule out; an agent only one a person turned
+/// on — a run of a paused schedule would skip the approval.
+pub fn may_run_now(by_person: bool, paused: bool) -> bool {
+    by_person || !paused
+}
+
+/// Whether a person's answer may be applied. `shown` is the `file_hash` of
+/// the text the person read, `on_disk` that of the file now. A denial is
+/// never refused for a change: it turns nothing on.
+pub fn check_answer(
+    pending: bool,
+    answer: ApprovalAnswer,
+    on_disk: &str,
+    shown: &str,
+) -> Result<(), ApprovalRefusal> {
+    if !pending {
+        return Err(ApprovalRefusal::NotPending);
+    }
+    if answer == ApprovalAnswer::Approve && on_disk != shown {
+        return Err(ApprovalRefusal::Changed);
+    }
+    Ok(())
+}
+
+/// A schedule's timetable in words: `cron <spec>` or `every <interval>`.
+pub fn when_label(file: &ScheduleFile) -> String {
+    match (&file.cron, &file.every) {
+        (Some(c), _) => format!("cron {c}"),
+        (_, Some(e)) => format!("every {e}"),
+        _ => "?".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turning_on_changes_only_the_paused_line() {
+        let text = "# nightly deps\ntitle = \"Nightly\"\npaused = true # off for now\nprompt = \"paused = true\"\n\n[env]\npaused = true\n";
+        let on = turned_on(text).unwrap();
+        assert_eq!(on, "# nightly deps\ntitle = \"Nightly\"\npaused = false # off for now\nprompt = \"paused = true\"\n\n[env]\npaused = true\n");
+        assert_eq!(turned_on("title = \"x\"\n[t]\npaused = true\n"), None);
+        assert_eq!(turned_on("paused = false\n"), None);
+    }
+
     use super::*;
 
     fn berlin() -> TimeZone {
@@ -800,5 +943,72 @@ mod tests {
         // ok runs, newest first: 6, 3, 2 (kept), 1 (has work), 0 (pruned).
         assert_eq!(prunable(&runs, 3, 1), vec![0]);
         assert_eq!(prunable(&runs, 1, 0), vec![0, 2, 3, 4]);
+    }
+    #[test]
+    fn an_approval_waits_only_while_paused() {
+        let req = ApprovalRequest {
+            requested: Timestamp::UNIX_EPOCH,
+            task: Some("acme/deps".into()),
+            why: None,
+        };
+        assert!(approval_pending(Some(&req), true));
+        assert!(!approval_pending(Some(&req), false));
+        assert!(!approval_pending(None, true));
+    }
+
+    #[test]
+    fn an_agent_runs_only_a_schedule_a_person_turned_on() {
+        assert!(may_run_now(true, true));
+        assert!(may_run_now(false, false));
+        assert!(!may_run_now(false, true));
+    }
+
+    #[test]
+    fn approving_needs_the_text_the_person_read() {
+        let read = file_hash("prompt = \"a\"");
+        let now = file_hash("prompt = \"b\"");
+        assert_ne!(read, now);
+        assert_eq!(read.len(), 32);
+        assert_eq!(
+            check_answer(true, ApprovalAnswer::Approve, &read, &read),
+            Ok(())
+        );
+        assert_eq!(
+            check_answer(true, ApprovalAnswer::Approve, &now, &read),
+            Err(ApprovalRefusal::Changed)
+        );
+        // Denying turns nothing on, so a change since doesn't matter.
+        assert_eq!(
+            check_answer(true, ApprovalAnswer::Deny, &now, &read),
+            Ok(())
+        );
+        assert_eq!(
+            check_answer(false, ApprovalAnswer::Deny, &read, &read),
+            Err(ApprovalRefusal::NotPending)
+        );
+    }
+
+    #[test]
+    fn approval_request_round_trips_without_empty_fields() {
+        let req = ApprovalRequest {
+            requested: Timestamp::UNIX_EPOCH,
+            task: None,
+            why: Some("weekly deps".into()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("task"));
+        assert_eq!(serde_json::from_str::<ApprovalRequest>(&json).unwrap(), req);
+    }
+
+    #[test]
+    fn when_label_names_cron_or_interval() {
+        let mut f = ScheduleFile {
+            cron: Some("0 6 * * 1-5".into()),
+            ..Default::default()
+        };
+        assert_eq!(when_label(&f), "cron 0 6 * * 1-5");
+        f.cron = None;
+        f.every = Some("4h".into());
+        assert_eq!(when_label(&f), "every 4h");
     }
 }

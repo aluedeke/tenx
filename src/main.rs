@@ -184,6 +184,7 @@ fn run() -> Result<()> {
                     keep,
                     keep_failed,
                     replace,
+                    why,
                     ws_dir,
                 } = *add;
                 let file = tenx_core::schedule::ScheduleFile {
@@ -202,13 +203,15 @@ fn run() -> Result<()> {
                     keep_failed,
                     paused: false,
                 };
-                cli::schedule::add(ws_dir.as_deref(), &name, file, replace)?;
+                cli::schedule::add(ws_dir.as_deref(), &name, file, replace, why.as_deref())?;
             }
             cli::ScheduleCommands::List { json } => cli::schedule::list(json)?,
             cli::ScheduleCommands::Runs { name, json, ws_dir } => cli::schedule::runs(ws_dir.as_deref(), name.as_deref(), json)?,
             cli::ScheduleCommands::Run { name, ws_dir } => cli::schedule::run_now(ws_dir.as_deref(), &name)?,
-            cli::ScheduleCommands::Pause { name, all: _, ws_dir } => cli::schedule::set_paused(ws_dir.as_deref(), name.as_deref(), true)?,
-            cli::ScheduleCommands::Resume { name, all: _, ws_dir } => cli::schedule::set_paused(ws_dir.as_deref(), name.as_deref(), false)?,
+            cli::ScheduleCommands::Pause { name, all: _, ws_dir } => cli::schedule::set_paused(ws_dir.as_deref(), name.as_deref(), true, None)?,
+            cli::ScheduleCommands::Resume { name, all: _, why, ws_dir } => {
+                cli::schedule::set_paused(ws_dir.as_deref(), name.as_deref(), false, why.as_deref())?
+            }
             cli::ScheduleCommands::Rm { name, ws_dir } => cli::schedule::rm(ws_dir.as_deref(), &name)?,
             cli::ScheduleCommands::Quiet => cli::schedule::quiet()?,
             cli::ScheduleCommands::Promote { task, ws_dir } => cli::schedule::promote(ws_dir.as_deref(), task.as_deref())?,

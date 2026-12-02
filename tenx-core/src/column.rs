@@ -46,17 +46,29 @@ pub fn next_needing(from: Option<usize>, needs: &[bool]) -> Option<usize> {
 /// The section a task is listed under: its status's group, except that a
 /// pending secrets request (to unlock, or to supply a value) files it under
 /// [`TaskGroup::SecretsPending`] whatever its agent is doing — it needs a
-/// specific action from you even when the task is otherwise idle.
-pub fn section(status: TaskStatus, secrets_pending: bool) -> TaskGroup {
-    if secrets_pending { TaskGroup::SecretsPending } else { status.group() }
+/// specific action from you even when the task is otherwise idle — and a
+/// schedule the task asked a person to approve (`asks_approval`) files it
+/// under [`TaskGroup::Waiting`], beside the permission prompts: the agent
+/// waits on your answer there too, even while it works on.
+pub fn section(status: TaskStatus, secrets_pending: bool, asks_approval: bool) -> TaskGroup {
+    if secrets_pending {
+        TaskGroup::SecretsPending
+    } else if asks_approval {
+        TaskGroup::Waiting
+    } else {
+        status.group()
+    }
 }
 
-/// What a row is ordered by: its section, then the status it was filed with
+/// What a row is ordered by: its section, then whether it asks for a
+/// schedule's approval (first, as a permission prompt is: it waits on you
+/// however idle its agent is), then the status it was filed with
 /// (`TaskStatus::rank`, so blocked before done within "waiting"), then its
 /// last activity, newest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortKey {
     pub section: TaskGroup,
+    pub asks_approval: bool,
     pub status: TaskStatus,
     pub activity: SystemTime,
 }
@@ -66,16 +78,18 @@ pub fn compare(a: &SortKey, b: &SortKey) -> Ordering {
     a.section
         .rank()
         .cmp(&b.section.rank())
+        .then(b.asks_approval.cmp(&a.asks_approval))
         .then(a.status.rank().cmp(&b.status.rank()))
         .then(b.activity.cmp(&a.activity))
 }
 
 /// Whether a row wants something from you right now: filed under a pending
-/// secrets request, or an agent that is blocked or rang the bell. `status`
-/// is the live one, not the one the row was filed with, so a task that got
-/// stuck since the list was built still counts.
-pub fn needs_you(section: TaskGroup, status: TaskStatus) -> bool {
-    section == TaskGroup::SecretsPending || status.needs_you()
+/// secrets request, a schedule it asked you to approve, or an agent that is
+/// blocked or rang the bell. `status` is the live one, not the one the row
+/// was filed with, so a task that got stuck since the list was built still
+/// counts.
+pub fn needs_you(section: TaskGroup, status: TaskStatus, asks_approval: bool) -> bool {
+    section == TaskGroup::SecretsPending || asks_approval || status.needs_you()
 }
 
 /// The filter: a case-insensitive subsequence match (fuzzy) — are all the
@@ -106,14 +120,62 @@ mod tests {
     use std::time::Duration;
 
     fn key(section: TaskGroup, status: TaskStatus, secs: u64) -> SortKey {
-        SortKey { section, status, activity: SystemTime::UNIX_EPOCH + Duration::from_secs(secs) }
+        SortKey {
+            section,
+            asks_approval: false,
+            status,
+            activity: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+        }
     }
 
     #[test]
     fn secrets_pending_overrides_the_status_group() {
-        assert_eq!(section(TaskStatus::Idle, true), TaskGroup::SecretsPending);
-        assert_eq!(section(TaskStatus::Working, false), TaskGroup::Working);
-        assert_eq!(section(TaskStatus::Done, false), TaskGroup::Waiting);
+        assert_eq!(
+            section(TaskStatus::Idle, true, false),
+            TaskGroup::SecretsPending
+        );
+        assert_eq!(
+            section(TaskStatus::Idle, true, true),
+            TaskGroup::SecretsPending
+        );
+        assert_eq!(
+            section(TaskStatus::Working, false, false),
+            TaskGroup::Working
+        );
+        assert_eq!(section(TaskStatus::Done, false, false), TaskGroup::Waiting);
+    }
+
+    #[test]
+    fn a_task_asking_for_an_approval_comes_first_in_its_section() {
+        let mut asking = key(TaskGroup::Waiting, TaskStatus::Done, 1);
+        asking.asks_approval = true;
+        let mut rows = [
+            key(TaskGroup::Waiting, TaskStatus::Blocked, 50),
+            asking,
+            key(TaskGroup::SecretsPending, TaskStatus::Idle, 1),
+        ];
+        rows.sort_by(compare);
+        assert_eq!(
+            rows.map(|k| (k.section, k.asks_approval)),
+            [
+                (TaskGroup::SecretsPending, false),
+                (TaskGroup::Waiting, true),
+                (TaskGroup::Waiting, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_asking_for_a_schedule_approval_waits_for_you() {
+        // Its agent works on, or is done: the row still waits for your answer.
+        assert_eq!(
+            section(TaskStatus::Working, false, true),
+            TaskGroup::Waiting
+        );
+        assert_eq!(section(TaskStatus::Idle, false, true), TaskGroup::Waiting);
+        assert!(needs_you(TaskGroup::Waiting, TaskStatus::Done, true));
+        assert!(needs_you(TaskGroup::Waiting, TaskStatus::Working, true));
+        assert!(!needs_you(TaskGroup::Waiting, TaskStatus::Done, false));
     }
 
     #[test]
@@ -144,11 +206,15 @@ mod tests {
 
     #[test]
     fn needs_you_is_secrets_or_a_needy_status() {
-        assert!(needs_you(TaskGroup::SecretsPending, TaskStatus::Idle));
-        assert!(needs_you(TaskGroup::Working, TaskStatus::Blocked));
-        assert!(needs_you(TaskGroup::Waiting, TaskStatus::Signaled));
-        assert!(!needs_you(TaskGroup::Waiting, TaskStatus::Done));
-        assert!(!needs_you(TaskGroup::Working, TaskStatus::Working));
+        assert!(needs_you(
+            TaskGroup::SecretsPending,
+            TaskStatus::Idle,
+            false
+        ));
+        assert!(needs_you(TaskGroup::Working, TaskStatus::Blocked, false));
+        assert!(needs_you(TaskGroup::Waiting, TaskStatus::Signaled, false));
+        assert!(!needs_you(TaskGroup::Waiting, TaskStatus::Done, false));
+        assert!(!needs_you(TaskGroup::Working, TaskStatus::Working, false));
     }
 
     #[test]

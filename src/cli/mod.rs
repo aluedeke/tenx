@@ -656,6 +656,10 @@ pub struct ScheduleAdd {
     /// Overwrite a schedule of the same name
     #[arg(long)]
     pub replace: bool,
+    /// From an agent: what the schedule is for, shown to the person asked
+    /// to approve it
+    #[arg(long)]
+    pub why: Option<String>,
     /// Add it to this workspace (directory or registered name)
     #[arg(long)]
     pub ws_dir: Option<String>,
@@ -679,7 +683,8 @@ pub enum ScheduleCommands {
         #[arg(long)]
         ws_dir: Option<String>,
     },
-    /// Start a run now, whatever the timetable says
+    /// Start a run now, whatever the timetable says (from an agent: only a
+    /// schedule a person turned on)
     Run {
         name: String,
         #[arg(long)]
@@ -694,12 +699,16 @@ pub enum ScheduleCommands {
         #[arg(long)]
         ws_dir: Option<String>,
     },
-    /// Start running a paused schedule again (needs a terminal)
+    /// Start running a paused schedule again. From an agent it asks a person
+    /// to approve it instead (in tenx web and the tenx app)
     Resume {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         name: Option<String>,
         #[arg(long)]
         all: bool,
+        /// From an agent: why it should run, shown to the person asked
+        #[arg(long)]
+        why: Option<String>,
         #[arg(long)]
         ws_dir: Option<String>,
     },

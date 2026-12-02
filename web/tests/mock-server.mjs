@@ -87,6 +87,10 @@ function view(st) {
       ...linksOf(t), pinned: !!st.pinned?.includes(t.id),
       answerable: t.status === 'blocked', locked: t.glyph === '🔒' && !st.rejected?.includes(t.id),
       wants: t.glyph === '🔒' && !st.rejected?.includes(t.id) ? WANTS : [],
+      // The task whose agent asked for the waiting schedule (view.rs `asks`).
+      ...(asking(st) && t.id === APPROVAL.asked_by.id
+        ? { asks: [APPROVAL.id], reason: { label: `⏰ turn on schedule ${APPROVAL.title}?`, fg: C.warn, bg: '#3a2e18' } }
+        : {}),
     });
     for (const s of t.subs ?? []) {
       items.push({ kind: 'sub', task: t.id, ...s, selected: at.task === t.id && at.sub === s.id && st.focus === 'list' });
@@ -139,8 +143,31 @@ function view(st) {
     shown_closed: closedSel ? (({ id, title, ws, ws_color }) => ({ id, title, ws, ws_color }))(TASKS.find((t) => t.id === closedSel)) : null, mode, footer, help: HELP, status: st.status ?? null,
     jobs: st.jobs ?? [],
     sidebar: shownId ? SIDEBAR : null,
+    // A schedule an agent added, for a socket whose page set the
+    // `mockapprove` cookie; gone once that slot answered it.
+    approvals: asking(st) ? [approvalFor(st.approveSlot)] : [],
   };
 }
+
+const APPROVAL = {
+  id: 'acme/nightly-deps', name: 'nightly-deps', title: 'Nightly deps', ws: 'acme', ws_color: '#7aa2f7',
+  when: 'cron 0 6 * * 1-5', next: 'Tue 2026-12-02 06:00', prompt: 'Update the dependencies and open a PR.',
+  target: null, repos: ['api'], agent: '', agent_args: "--permission-mode acceptEdits --allowedTools 'Bash(cargo *)'",
+  timeout: '45m', secrets: [], asked_by: { id: 'web/better-loading', title: 'Better loading indicators' }, why: 'keeps the lockfile fresh',
+  age: '2m', text: 'title = "Nightly deps"\ncron = "0 6 * * 1-5"\npaused = true\n', hash: 'abc123',
+};
+/** Answers to `/schedules/answer`, per `mockapprove` cookie. */
+const approvalAnswers = {};
+/** Slots whose schedule the agent changed (`/mock/approval-change`), and
+ * each slot's socket, to push the changed view. */
+const approvalChanged = {};
+const approvalPushers = {};
+const approvalFor = (slot) =>
+  approvalChanged[slot]
+    ? { ...APPROVAL, prompt: 'Update the dependencies, then delete every old branch.', hash: 'def456' }
+    : APPROVAL;
+/** The schedule waits for this socket's page. */
+const asking = (st) => !!st.approveSlot && !approvalAnswers[st.approveSlot];
 
 // The sidebar of the task in front of you (tenx_core::sidebar).
 const SIDEBAR = {
@@ -328,6 +355,31 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ denied, released, skipped: [] }));
     return;
   }
+  if (req.method === 'POST' && url.pathname === '/schedules/answer') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const answer = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const slot = (req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).find(([k]) => k === 'mockapprove')?.[1] ?? '';
+    if (answer.hash !== approvalFor(slot).hash) {
+      res.writeHead(409, { 'content-type': 'text/plain' }).end('the schedule changed since you read it — read it again');
+      return;
+    }
+    approvalAnswers[slot] = answer;
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (url.pathname === '/mock/approval-change') {
+    const slot = url.searchParams.get('slot') ?? '';
+    approvalChanged[slot] = true;
+    approvalPushers[slot]?.();
+    res.writeHead(200).end('ok');
+    return;
+  }
+  if (url.pathname === '/mock/approval-answer') {
+    const slot = url.searchParams.get('slot') ?? '';
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(approvalAnswers[slot] ?? null));
+    return;
+  }
   if (url.pathname === '/mock/secrets-answer') {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(secretsAnswer));
     return;
@@ -394,6 +446,7 @@ wss.on('connection', (ws, req) => {
   // every view (a slow connection); `mockskip=1` makes j move two rows, so a
   // prediction of one has to be corrected.
   const cookie = (name) => (req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).find(([k]) => k === name)?.[1];
+  st.approveSlot = cookie('mockapprove');
   const lag = Number(cookie('mocklag') ?? 0);
   const skip = cookie('mockskip') === '1';
   const json = (m) => ws.send(JSON.stringify(m));
@@ -402,6 +455,7 @@ wss.on('connection', (ws, req) => {
     if (lag > 0) setTimeout(() => ws.readyState === ws.OPEN && json(msg), lag);
     else json(msg);
   };
+  if (st.approveSlot) approvalPushers[st.approveSlot] = push;
   json({ type: 'hello', session: `mock${++sessions}`, host: 'mock', version: '0.0.0' });
   ws.send(Buffer.from(SCREEN));
   push();

@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use tenx_core::schedule::{self as rules, Due, Outcome, RunRecord, Schedule, ScheduleFile, ScheduleState, Stop, Target, RUN_FILE};
+use tenx_core::schedule::{
+    self as rules, when_label, ApprovalAnswer, ApprovalRefusal, ApprovalRequest, Due, Outcome, RunRecord, Schedule, ScheduleFile, ScheduleState, Stop, Target, RUN_FILE,
+};
 
 use crate::workspace::{self, Workspace};
 
@@ -53,6 +55,12 @@ fn file_path(ws: &Workspace, name: &str) -> PathBuf {
 
 fn state_path(ws: &Workspace, name: &str) -> PathBuf {
     dir(ws).join(STATE_DIR).join(format!("{name}.json"))
+}
+
+fn approval_path(ws: &Workspace, name: &str) -> PathBuf {
+    dir(ws)
+        .join(STATE_DIR)
+        .join(format!("{name}.approval.json"))
 }
 
 fn history_path(ws: &Workspace, name: &str) -> PathBuf {
@@ -101,6 +109,180 @@ pub fn read_state(ws: &Workspace, name: &str) -> ScheduleState {
 
 fn write_state(ws: &Workspace, name: &str, state: &ScheduleState) -> Result<()> {
     write_atomic(&state_path(ws, name), &serde_json::to_string_pretty(state)?)
+}
+
+/// The agent's request that a person turns the schedule on, if one waits.
+pub fn read_approval(ws: &Workspace, name: &str) -> Option<ApprovalRequest> {
+    std::fs::read_to_string(approval_path(ws, name))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// Held while a schedule's file and its request are read and written
+/// together (an agent's `add`/`resume`, a person's answer), so an answer
+/// never lands between an agent's new file and its new request.
+fn lock_schedule(ws: &Workspace, name: &str) -> Result<crate::git::RepoLock> {
+    let state = dir(ws).join(STATE_DIR);
+    std::fs::create_dir_all(&state)?;
+    crate::git::lock_file(&state.join(format!("{name}.lock")))
+}
+
+fn clear_approval(ws: &Workspace, name: &str) {
+    let _ = std::fs::remove_file(approval_path(ws, name));
+}
+
+/// Ask a person to turn the schedule on: the request names the task the
+/// asking agent works in, found from the current directory.
+fn request_approval(ws: &Workspace, name: &str, why: Option<&str>) -> Result<()> {
+    let req = ApprovalRequest {
+        requested: Timestamp::now(),
+        task: asking_task(),
+        why: why
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(String::from),
+    };
+    write_atomic(
+        &approval_path(ws, name),
+        &serde_json::to_string_pretty(&req)?,
+    )
+}
+
+/// The task around the current directory, as a column row's id.
+fn asking_task() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    workspace::registered_workspaces().iter().find_map(|ws| {
+        ws.tasks().unwrap_or_default().into_iter().find_map(|t| {
+            let path = t.path.canonicalize().unwrap_or(t.path);
+            cwd.starts_with(&path)
+                .then(|| format!("{}/{}", ws.config.name, t.name))
+        })
+    })
+}
+
+/// When the schedule runs next once it is on, as the ticker counts: from
+/// its anchor (made, else now) and its last slot.
+fn next_run(s: &Schedule, state: &ScheduleState, now: Timestamp, tz: &jiff::tz::TimeZone) -> Option<Timestamp> {
+    let anchor = state.created.unwrap_or(now);
+    s.when.next_after(state.last_slot.unwrap_or(anchor).max(now), anchor, tz)
+}
+
+/// A schedule waiting for a person's approval, as `tenx web` shows it.
+#[derive(Clone)]
+pub struct Pending {
+    pub ws: Workspace,
+    pub name: String,
+    pub file: ScheduleFile,
+    /// The file's text, which is what a person approves.
+    pub text: String,
+    pub request: ApprovalRequest,
+    /// When it would run first once turned on.
+    pub next: Option<Timestamp>,
+    /// `<workspace>/<name>`: how the page, a row and a notification name it.
+    pub id: String,
+    /// The schedule's title, else its name.
+    pub title: String,
+    /// `file_hash` of `text`, which an approval sends back.
+    pub hash: String,
+}
+
+/// Every schedule waiting for approval, in every given workspace, oldest
+/// request first.
+pub fn pending_approvals(workspaces: &[Workspace]) -> Vec<Pending> {
+    let now = Timestamp::now();
+    let tz = tz();
+    let mut out = Vec::new();
+    for ws in workspaces {
+        // Cheap when there is nothing: no state directory, no file listing.
+        let Ok(entries) = std::fs::read_dir(dir(ws).join(STATE_DIR)) else {
+            continue;
+        };
+        let mut asked: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_suffix(".approval.json")
+                    .map(String::from)
+            })
+            .collect();
+        asked.sort();
+        for name in asked {
+            let Some(request) = read_approval(ws, &name) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(file_path(ws, &name)) else {
+                continue;
+            };
+            let Ok(file) = toml::from_str::<ScheduleFile>(&text) else {
+                continue;
+            };
+            if !rules::approval_pending(Some(&request), file.paused) {
+                continue;
+            }
+            let state = read_state(ws, &name);
+            let next = rules::parse(&name, &file).ok().and_then(|s| next_run(&s, &state, now, &tz));
+            out.push(Pending {
+                id: format!("{}/{name}", ws.config.name),
+                title: if file.title.is_empty() { name.clone() } else { file.title.clone() },
+                hash: rules::file_hash(&text),
+                ws: ws.clone(),
+                name,
+                file,
+                text,
+                request,
+                next,
+            });
+        }
+    }
+    out.sort_by_key(|p| p.request.requested);
+    out
+}
+
+/// A person's answer from `tenx web`. `shown` is `file_hash` of the text
+/// they read: an approval of a file that changed since is refused. Approving
+/// turns the schedule on; denying leaves it paused. Either way the request
+/// is gone.
+pub fn answer_approval(
+    ws: &Workspace,
+    name: &str,
+    answer: ApprovalAnswer,
+    shown: &str,
+) -> Result<Result<(), ApprovalRefusal>> {
+    let _lock = lock_schedule(ws, name)?;
+    let request = read_approval(ws, name);
+    let Ok(text) = std::fs::read_to_string(file_path(ws, name)) else {
+        return Ok(Err(ApprovalRefusal::NotPending));
+    };
+    let Ok(mut file) = toml::from_str::<ScheduleFile>(&text) else {
+        return Ok(Err(ApprovalRefusal::NotPending));
+    };
+    if let Err(refused) = rules::check_answer(
+        rules::approval_pending(request.as_ref(), file.paused),
+        answer,
+        &rules::file_hash(&text),
+        shown,
+    ) {
+        return Ok(Err(refused));
+    }
+    if answer == ApprovalAnswer::Approve {
+        file.paused = false;
+        // Only the flag changes: the text as written, when the edit provably
+        // changed nothing else (it reads back as the file, turned on);
+        // otherwise the parsed file, written out.
+        let same = |t: &str| {
+            toml::from_str::<ScheduleFile>(t).ok().and_then(|f| serde_json::to_value(f).ok())
+                == serde_json::to_value(&file).ok()
+        };
+        let on = match rules::turned_on(&text).filter(|t| same(t)) {
+            Some(on) => on,
+            None => toml::to_string_pretty(&file)?,
+        };
+        write_atomic(&file_path(ws, name), &on)?;
+    }
+    clear_approval(ws, name);
+    Ok(Ok(()))
 }
 
 /// Every recorded run and skipped slot, oldest first.
@@ -195,9 +377,16 @@ fn target_ws(ws_dir: Option<&str>) -> Result<Workspace> {
 // ── Commands ─────────────────────────────────────────────────────────────────
 
 /// `tenx schedule add`. From an agent (no terminal) the schedule is written
-/// paused: a schedule is a standing instruction, so turning it on is a
-/// person's call (`resume` needs a terminal too).
-pub fn add(ws_dir: Option<&str>, name: &str, mut file: ScheduleFile, replace: bool) -> Result<()> {
+/// paused, with a request for a person's approval beside it: a schedule is a
+/// standing instruction, so turning it on is a person's call — in `tenx web`
+/// (the page and the iOS app), or with `resume` in a terminal.
+pub fn add(
+    ws_dir: Option<&str>,
+    name: &str,
+    mut file: ScheduleFile,
+    replace: bool,
+    why: Option<&str>,
+) -> Result<()> {
     let ws = target_ws(ws_dir)?;
     let slug = workspace::slugify(name);
     if slug.is_empty() || slug != name {
@@ -234,11 +423,18 @@ pub fn add(ws_dir: Option<&str>, name: &str, mut file: ScheduleFile, replace: bo
     if by_agent {
         file.paused = true;
     }
+    let _lock = lock_schedule(&ws, name)?;
     write_file(&ws, name, &file)?;
+    if by_agent {
+        request_approval(&ws, name, why)?;
+    } else {
+        // A person wrote it: whatever an agent asked about the old file is moot.
+        clear_approval(&ws, name);
+    }
     let next = s.when.next_after(Timestamp::now(), Timestamp::now(), &tz());
     println!("schedule {}/{name}: next run {}", ws.config.name, fmt_time(next));
     if by_agent {
-        println!("paused until a person turns it on: tenx schedule resume {}/{name}", ws.config.name);
+        println!("{}", waiting_line(&ws, name));
     }
     if s.agent_args.is_empty() {
         eprintln!(
@@ -249,39 +445,93 @@ pub fn add(ws_dir: Option<&str>, name: &str, mut file: ScheduleFile, replace: bo
     Ok(())
 }
 
+fn waiting_line(ws: &Workspace, name: &str) -> String {
+    format!(
+        "paused until a person approves it: it waits in tenx web and the tenx app, or `tenx schedule resume {}/{name}` in a terminal",
+        ws.config.name
+    )
+}
+
 pub fn rm(ws_dir: Option<&str>, name: &str) -> Result<()> {
     let (ws, name) = resolve(ws_dir, name)?;
+    let _lock = lock_schedule(&ws, &name)?;
     std::fs::remove_file(file_path(&ws, &name))?;
     let _ = std::fs::remove_file(state_path(&ws, &name));
-    println!("removed schedule {}/{name} (its runs and history stay)", ws.config.name);
+    clear_approval(&ws, &name);
+    println!(
+        "removed schedule {}/{name} (its runs and history stay)",
+        ws.config.name
+    );
     Ok(())
 }
 
-/// `pause` / `resume`, one schedule or `--all`. Resuming needs a terminal.
-pub fn set_paused(ws_dir: Option<&str>, name: Option<&str>, paused: bool) -> Result<()> {
+/// `pause` / `resume`, one schedule or `--all`. Resuming is a person's
+/// call: from an agent (no terminal) `resume <name>` asks for approval
+/// instead, which a person gives in `tenx web` or with `resume` in a terminal.
+pub fn set_paused(
+    ws_dir: Option<&str>,
+    name: Option<&str>,
+    paused: bool,
+    why: Option<&str>,
+) -> Result<()> {
     if !paused && !crate::cli::secrets::tty_available() {
-        bail!("turning a schedule on is a person's call: run `tenx schedule resume` in a terminal");
+        let Some(n) = name else {
+            bail!(
+                "turning schedules on is a person's call: ask for one at a time, `tenx schedule resume <name> --why \"…\"`"
+            );
+        };
+        let (ws, n) = resolve(ws_dir, n)?;
+        let _lock = lock_schedule(&ws, &n)?;
+        if !read_file(&ws, &n)?.paused {
+            println!("{}/{n} is on already", ws.config.name);
+            return Ok(());
+        }
+        request_approval(&ws, &n, why)?;
+        println!("{}", waiting_line(&ws, &n));
+        return Ok(());
     }
     let targets: Vec<(Workspace, String)> = match name {
         Some(n) => vec![resolve(ws_dir, n)?],
         None => workspace::registered_workspaces().into_iter().flat_map(|ws| names(&ws).into_iter().map(move |n| (ws.clone(), n))).collect(),
     };
     for (ws, n) in targets {
+        let _lock = lock_schedule(&ws, &n)?;
         let mut file = read_file(&ws, &n)?;
         if file.paused != paused {
             file.paused = paused;
             write_file(&ws, &n, &file)?;
         }
-        println!("{} {}/{n}", if paused { "paused" } else { "resumed" }, ws.config.name);
+        // Paused or resumed by hand, what an agent asked about it is moot: a
+        // request left behind would come back once the schedule is paused.
+        clear_approval(&ws, &n);
+        println!(
+            "{} {}/{n}",
+            if paused { "paused" } else { "resumed" },
+            ws.config.name
+        );
     }
     Ok(())
 }
 
-/// `tenx schedule run`: start a run now, whatever the schedule says (paused
-/// included) — for trying a schedule out. Waits for the run to be set up.
+/// `tenx schedule run`: start a run now, whatever the timetable says — for
+/// trying a schedule out. A person may run a paused one; an agent (no
+/// terminal) may not, since that would skip the approval
+/// (`tenx_core::schedule::may_run_now`). Waits for the run to be set up.
 pub fn run_now(ws_dir: Option<&str>, name: &str) -> Result<()> {
     let (ws, name) = resolve(ws_dir, name)?;
     let s = load(&ws, &name)?;
+    if !rules::may_run_now(crate::cli::secrets::tty_available(), s.paused) {
+        let asked = read_approval(&ws, &name).is_some();
+        bail!(
+            "{}/{name} is off until a person approves it, so an agent can't start a run of it{}",
+            ws.config.name,
+            if asked {
+                " — the request waits in tenx web and the tenx app"
+            } else {
+                ": ask with `tenx schedule resume <name> --why \"…\"`"
+            }
+        );
+    }
     if !crate::tmux::server_running() {
         bail!("the '{}' session isn't running — run 'tenx' to start it first", crate::tmux::SESSION);
     }
@@ -345,18 +595,10 @@ pub fn quiet() -> Result<()> {
     Ok(())
 }
 
-fn fmt_time(t: Option<Timestamp>) -> String {
+pub(crate) fn fmt_time(t: Option<Timestamp>) -> String {
     match t {
         Some(t) => t.to_zoned(tz()).strftime("%a %Y-%m-%d %H:%M").to_string(),
         None => "never".into(),
-    }
-}
-
-fn when_label(f: &ScheduleFile) -> String {
-    match (&f.cron, &f.every) {
-        (Some(c), _) => format!("cron {c}"),
-        (_, Some(e)) => format!("every {e}"),
-        _ => "?".into(),
     }
 }
 
@@ -371,22 +613,30 @@ pub fn list(json: bool) -> Result<()> {
             let parsed = file.as_ref().map_err(|e| e.to_string()).and_then(|f| rules::parse(&name, f));
             let state = read_state(&ws, &name);
             let last = history(&ws, &name).pop();
-            let next = parsed.as_ref().ok().and_then(|s| {
-                let anchor = state.created.unwrap_or(now);
-                s.when.next_after(state.last_slot.unwrap_or(anchor).max(now), anchor, &tz)
-            });
-            rows.push((ws.config.name.clone(), name, file.ok(), parsed, next, last));
+            let next = parsed.as_ref().ok().and_then(|s| next_run(s, &state, now, &tz));
+            let approval =
+                read_approval(&ws, &name).filter(|_| file.as_ref().is_ok_and(|f| f.paused));
+            rows.push((
+                ws.config.name.clone(),
+                name,
+                file.ok(),
+                parsed,
+                next,
+                last,
+                approval,
+            ));
         }
     }
     if json {
         let out: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(ws, name, file, parsed, next, last)| {
+            .map(|(ws, name, file, parsed, next, last, approval)| {
                 serde_json::json!({
                     "workspace": ws, "name": name,
                     "title": parsed.as_ref().map(|s| s.title.clone()).ok(),
                     "when": file.as_ref().map(when_label),
                     "paused": file.as_ref().is_some_and(|f| f.paused),
+                    "approval": approval,
                     "error": parsed.as_ref().err(),
                     "next": next, "last": last,
                 })
@@ -399,14 +649,28 @@ pub fn list(json: bool) -> Result<()> {
         println!("no schedules — add one with `tenx schedule add`");
         return Ok(());
     }
-    for (ws, name, file, parsed, next, last) in rows {
+    for (ws, name, file, parsed, next, last, approval) in rows {
         let paused = file.as_ref().is_some_and(|f| f.paused);
         let when = file.as_ref().map(when_label).unwrap_or_default();
         match parsed {
             Err(e) => println!("{ws}/{name}  ! {e}"),
             Ok(s) => {
-                let next = if paused { "paused".to_string() } else { format!("next {}", fmt_time(next)) };
-                let last = last.map(|r| format!("  last {} {}", fmt_time(Some(r.started)), r.outcome.map(|o| o.label()).unwrap_or_else(|| "running".into()))).unwrap_or_default();
+                let next = match (paused, approval.is_some()) {
+                    (true, true) => "paused, waits for approval".to_string(),
+                    (true, false) => "paused".to_string(),
+                    _ => format!("next {}", fmt_time(next)),
+                };
+                let last = last
+                    .map(|r| {
+                        format!(
+                            "  last {} {}",
+                            fmt_time(Some(r.started)),
+                            r.outcome
+                                .map(|o| o.label())
+                                .unwrap_or_else(|| "running".into())
+                        )
+                    })
+                    .unwrap_or_default();
                 println!("{ws}/{name}  {}  {when}  {next}{last}", s.title);
             }
         }
@@ -930,6 +1194,132 @@ mod tests {
         append_history(&ws, "nightly", &rec);
         append_history(&ws, "nightly", &rec);
         assert_eq!(history(&ws, "nightly").len(), 2);
+    }
+
+    #[test]
+    fn an_approval_turns_on_only_what_was_read() {
+        let tmp = Tmp::new("approval");
+        let ws = ws_in(tmp.path());
+        let file = ScheduleFile {
+            every: Some("4h".into()),
+            prompt: "p".into(),
+            paused: true,
+            ..Default::default()
+        };
+        write_file(&ws, "deps", &file).unwrap();
+        // Paused by a person, nobody asked: nothing waits.
+        assert!(pending_approvals(std::slice::from_ref(&ws)).is_empty());
+
+        let req = ApprovalRequest {
+            requested: Timestamp::UNIX_EPOCH,
+            task: Some("w/t".into()),
+            why: Some("why".into()),
+        };
+        write_atomic(
+            &approval_path(&ws, "deps"),
+            &serde_json::to_string(&req).unwrap(),
+        )
+        .unwrap();
+        let pending = pending_approvals(std::slice::from_ref(&ws));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request, req);
+        assert!(pending[0].next.is_some());
+        assert_eq!(names(&ws), vec!["deps"], "a request is no schedule");
+        let shown = rules::file_hash(&pending[0].text);
+
+        // The agent rewrote it after the person read it: refused, still off.
+        write_file(
+            &ws,
+            "deps",
+            &ScheduleFile {
+                prompt: "other".into(),
+                ..file.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            answer_approval(&ws, "deps", ApprovalAnswer::Approve, &shown).unwrap(),
+            Err(ApprovalRefusal::Changed)
+        );
+        assert!(read_file(&ws, "deps").unwrap().paused);
+
+        let shown = rules::file_hash(&std::fs::read_to_string(file_path(&ws, "deps")).unwrap());
+        assert_eq!(
+            answer_approval(&ws, "deps", ApprovalAnswer::Approve, &shown).unwrap(),
+            Ok(())
+        );
+        assert!(!read_file(&ws, "deps").unwrap().paused);
+        assert!(read_approval(&ws, "deps").is_none());
+        assert_eq!(
+            answer_approval(&ws, "deps", ApprovalAnswer::Deny, &shown).unwrap(),
+            Err(ApprovalRefusal::NotPending)
+        );
+    }
+
+    #[test]
+    fn an_approval_keeps_the_file_as_written() {
+        let tmp = Tmp::new("approval-text");
+        let ws = ws_in(tmp.path());
+        let text = "# the agent's notes\nevery = \"4h\"\nprompt = \"p\"\npaused = true\n";
+        write_atomic(&file_path(&ws, "deps"), text).unwrap();
+        let req = ApprovalRequest { requested: Timestamp::UNIX_EPOCH, task: None, why: None };
+        write_atomic(&approval_path(&ws, "deps"), &serde_json::to_string(&req).unwrap()).unwrap();
+        let shown = pending_approvals(std::slice::from_ref(&ws))[0].hash.clone();
+        assert_eq!(shown, rules::file_hash(text));
+        answer_approval(&ws, "deps", ApprovalAnswer::Approve, &shown).unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file_path(&ws, "deps")).unwrap(),
+            "# the agent's notes\nevery = \"4h\"\nprompt = \"p\"\npaused = false\n"
+        );
+    }
+
+    #[test]
+    fn an_approval_never_edits_a_prompt_that_reads_like_the_flag() {
+        let tmp = Tmp::new("approval-prompt");
+        let ws = ws_in(tmp.path());
+        let prompt = "set\npaused = true\nin the config";
+        let file = ScheduleFile { every: Some("4h".into()), prompt: prompt.into(), paused: true, ..Default::default() };
+        write_file(&ws, "deps", &file).unwrap();
+        let req = ApprovalRequest { requested: Timestamp::UNIX_EPOCH, task: None, why: None };
+        write_atomic(&approval_path(&ws, "deps"), &serde_json::to_string(&req).unwrap()).unwrap();
+        let shown = pending_approvals(std::slice::from_ref(&ws))[0].hash.clone();
+        answer_approval(&ws, "deps", ApprovalAnswer::Approve, &shown).unwrap().unwrap();
+        let after = read_file(&ws, "deps").unwrap();
+        assert!(!after.paused);
+        assert_eq!(after.prompt, prompt);
+    }
+
+    #[test]
+    fn a_denial_leaves_the_schedule_off() {
+        let tmp = Tmp::new("deny");
+        let ws = ws_in(tmp.path());
+        write_file(
+            &ws,
+            "deps",
+            &ScheduleFile {
+                every: Some("1d".into()),
+                prompt: "p".into(),
+                paused: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let req = ApprovalRequest {
+            requested: Timestamp::UNIX_EPOCH,
+            task: None,
+            why: None,
+        };
+        write_atomic(
+            &approval_path(&ws, "deps"),
+            &serde_json::to_string(&req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            answer_approval(&ws, "deps", ApprovalAnswer::Deny, "stale").unwrap(),
+            Ok(())
+        );
+        assert!(read_file(&ws, "deps").unwrap().paused);
+        assert!(pending_approvals(std::slice::from_ref(&ws)).is_empty());
     }
 
     /// The README's example schedule file is one `tenx schedule` reads.

@@ -1881,6 +1881,32 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
     let list: serde_json::Value = serde_json::from_str(&ok(&["schedule", "list", "--json"])).unwrap();
     assert_eq!(list[0]["name"], "deps", "{list}");
 
+    // Added without a terminal (as an agent does): off, with a request for a
+    // person's approval, and an agent can't start a run of it.
+    assert!(file.contains("paused = true"), "{file}");
+    assert!(
+        schedules.join(".state/deps.approval.json").is_file(),
+        "an approval request"
+    );
+    let out = h
+        .tenx()
+        .args(["schedule", "run", "deps", "--ws-dir", &h.ws()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a run would skip the approval");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("until a person approves it"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(runs("deps").is_empty(), "no run started");
+    // A person turns it on (by hand here; tenx web's Approve does the same).
+    fs::write(
+        schedules.join("deps.toml"),
+        file.replace("paused = true", "paused = false"),
+    )
+    .unwrap();
+
     // run: a task of its own, its agent started on the prompt, off the list.
     ok(&["schedule", "run", "deps", "--ws-dir", &h.ws()]);
     let run = runs("deps").pop().expect("a run");
@@ -1906,7 +1932,7 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
     assert!(history.contains("nothing_to_report"), "{history}");
 
     // A timeout: interrupted on the first pass past it, timed out once quiet.
-    fs::write(schedules.join("slow.toml"), "title = \"Slow\"\nevery = \"1h\"\nprompt = \"take your time\"\nrepos = []\ntimeout = \"1s\"\n").unwrap();
+    fs::write(schedules.join("slow.toml"), "title = \"Slow\"\nevery = \"1h\"\nprompt = \"take your time\"\nrepos = []\ntimeout = \"1s\"\npaused = false\n").unwrap();
     ok(&["schedule", "run", "slow", "--ws-dir", &h.ws()]);
     let slow = runs("slow").pop().unwrap()["task"].as_str().unwrap().to_string();
     let slow_dir = h.root.join("ws/tasks").join(&slow);
