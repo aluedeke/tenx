@@ -36,6 +36,7 @@ import { applyPatch } from '@/lib/viewpatch';
 import { describe, failure as failed, pageState, trackShown } from '@/lib/clipdiag';
 import { OBSIDIAN_URL, copyText, linkHref, linkKey, openExternal, routeLinks } from '@/lib/links';
 import { isPage, pageKey } from '@/lib/pages';
+import * as reload from '@/lib/reload';
 import { palette } from '@/palette';
 import {
   DRAWER_MARGIN,
@@ -235,8 +236,70 @@ export function App() {
   // no room beside it: a phone (the server's `narrow`), or narrower than
   // COLUMN_ROOM. Picking a task then puts it away.
   const overlay = narrow || !roomy;
-  const state = useRef({ focus, visible, narrow, overlay, ctrlSticky, touch, kbOpen, mic, speaker, current: view?.current ?? '' });
-  state.current = { focus, visible, narrow, overlay, ctrlSticky, touch, kbOpen, mic, speaker, current: view?.current ?? '' };
+  // `mode`, `secrets`, `pasteBox` and `status`: what a reload waits for (lib/reload).
+  const latest = {
+    focus,
+    visible,
+    narrow,
+    overlay,
+    ctrlSticky,
+    touch,
+    kbOpen,
+    mic,
+    speaker,
+    current: view?.current ?? '',
+    mode: view?.mode.kind ?? 'list',
+    secrets: secretsTask !== null,
+    pasteBox: pasteBox !== null,
+    status,
+  };
+  const state = useRef(latest);
+  state.current = latest;
+
+  // A new build of tenx web (lib/reload): the page's own build is the one
+  // its HTML names (else, from an older server, the first `hello`'s); a
+  // `hello` naming another waits until the page is quiet, then reloads it.
+  const loadedBuild = useRef<string | null>(null);
+  const [heardBuild, setHeardBuild] = useState<string | null>(null);
+  const lastInput = useRef(0);
+  // A view from this socket has come: until then the one shown is the old
+  // server's, and what the new one will show is not known.
+  const viewSinceHello = useRef(false);
+  // Set further down, where the shown page is known.
+  const pageOpen = useRef(false);
+  useEffect(() => {
+    const touched = () => {
+      lastInput.current = Date.now();
+    };
+    const opts = { capture: true, passive: true };
+    for (const ev of reload.INPUT_EVENTS) window.addEventListener(ev, touched, opts);
+    return () => {
+      for (const ev of reload.INPUT_EVENTS) window.removeEventListener(ev, touched, opts);
+    };
+  }, []);
+  useEffect(() => {
+    if (!reload.differs(loadedBuild.current, heardBuild)) return;
+    const check = () => {
+      const { mode, secrets, pasteBox, mic, speaker, status } = state.current;
+      const why = reload.busy({
+        connected: status === 'open',
+        secrets,
+        pasteBox,
+        mic,
+        speaker,
+        mode: viewSinceHello.current ? mode : 'loading',
+        pageOpen: pageOpen.current,
+        field: typedField(),
+      });
+      const since = Date.now() - Math.max(lastInput.current, conn.current?.lastUserInput ?? 0);
+      if (reload.step(loadedBuild.current, heardBuild, why, since) !== 'reload') return;
+      conn.current?.send({ type: 'log', message: `reload: build ${loadedBuild.current} → ${heardBuild}` });
+      window.location.replace(reload.reloadUrl(window.location.href));
+    };
+    check();
+    const timer = setInterval(check, 1000);
+    return () => clearInterval(timer);
+  }, [heardBuild]);
 
   // Inputs that change the column are numbered and kept until a view
   // acknowledges them, so the column can be drawn with their effect before
@@ -296,6 +359,9 @@ export function App() {
         switch (msg.type) {
           case 'hello': {
             setHost(msg.host);
+            loadedBuild.current ??= reload.pageBuild(document) ?? msg.build ?? null;
+            setHeardBuild(msg.build ?? null);
+            viewSinceHello.current = false;
             // A new socket numbers its inputs from 1, and what was waiting
             // for the old one's acknowledgement is gone with it.
             seq.current = 0;
@@ -317,6 +383,7 @@ export function App() {
           }
           case 'view':
           case 'patch': {
+            viewSinceHello.current = true;
             // A patch applies to the last view this socket sent, which came
             // before it on the same socket (the first one is always whole).
             const next = msg.type === 'view' ? msg.view : lastView.current && applyPatch(lastView.current, msg);
@@ -1386,6 +1453,7 @@ export function App() {
   }, []);
   const shownPage =
     pages && pageShown && pageShown.task === barTask ? (pages.list.find((p) => p.id === pageShown.id) ?? null) : null;
+  pageOpen.current = appPages && shownPage !== null;
   // A page just asked for: shown once the view lists it.
   // Given up on another task, or when no view lists it soon (a refusal).
   const wantPage = useRef<{ task: string; url: string; at: number } | null>(null);
@@ -1850,4 +1918,14 @@ export function App() {
       )}
     </div>
   );
+}
+
+/** The text of the focused field, when the user types into it — not the
+ * terminal's own inputs (xterm's, the key sinks), which keep nothing. */
+function typedField(): string | null {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return null;
+  if (el.classList.contains('kbd-sink') || el.classList.contains('xterm-helper-textarea')) return null;
+  if (el instanceof HTMLInputElement && !['text', 'search', 'url', 'password', 'email', ''].includes(el.type)) return null;
+  return el.value;
 }
