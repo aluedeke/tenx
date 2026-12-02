@@ -30,6 +30,10 @@ pub(crate) mod apns;
 /// Who the push services should contact about this sender (RFC 8292 `sub`).
 const CONTACT: &str = "https://github.com/aluedeke/tenx";
 
+/// `tenx web`'s log in `~/.config/tenx`: its service's stdout and stderr
+/// (`web::service`), and where APNs writes its lines from any process.
+pub(crate) const LOG_FILE: &str = "web.log";
+
 /// How long a push service keeps a message for a device that is offline.
 const TTL_SECS: u64 = 4 * 3600;
 

@@ -134,7 +134,8 @@ fn deliver(target: Option<(&Workspace, &Task)>, title: Option<&str>, body: &str)
         url: if target.is_some() { format!("/?task={id}") } else { "/".to_string() },
     };
     match crate::push::Push::load() {
-        Ok(push) => {
+        Ok(mut push) => {
+            push.apns.quiet();
             let (sent, total) = push.send_all(&msg);
             match total {
                 0 => "Shown on the Mac. No phone or browser has notifications on (tenx web → ⋯ → notifications).".to_string(),
