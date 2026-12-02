@@ -50,6 +50,16 @@ jobs:
         with:
           prefix-key: v1-sherpa
           cache-directories: target/sherpa-onnx-prebuilt
+      # A cache restored from a partial key match can still bring the build
+      # script's result back without the libraries it downloaded (seen on
+      # macOS: "could not find native static library sherpa-onnx-c-api").
+      # Then forget the build script's run, so the build downloads again.
+      - name: Download sherpa-onnx again when the cache lost it
+        shell: bash
+        run: |
+          if ! find target/sherpa-onnx-prebuilt -name 'libsherpa-onnx-c-api.*' 2>/dev/null | grep -q .; then
+            rm -rf target/sherpa-onnx-prebuilt target/*/build/sherpa-onnx-sys-* target/*/.fingerprint/sherpa-onnx-sys-*
+          fi
       # The e2e test drives a throwaway tmux server (tests/e2e_tmux.rs).
       - name: Install tmux
         run: |
