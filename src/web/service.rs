@@ -3,6 +3,14 @@
 //! at login and restarted if it exits, instead of a terminal or `nohup`
 //! keeping it alive. What the files say is `tenx_core::service`.
 //!
+//! On macOS it runs in launchd's user domain (`user/<uid>`, boot to
+//! shutdown), not the screen login's (`gui/<uid>`), which a WindowServer crash
+//! or a logout ends along with every agent in it. launchd loads nothing into
+//! the user domain from `~/Library/LaunchAgents` by itself, so a second, tiny
+//! agent of the screen login (the loader) loads it at each login; `install`
+//! loads it at once. An install from an earlier release, in `gui/<uid>`, is
+//! moved by the next `install` or `restart`.
+//!
 //! The service starts with launchd's/systemd's bare environment, and if the
 //! tmux server isn't up yet `tenx web` starts it — so every pane would
 //! inherit that environment. The installing shell's `PATH` (and locale) is
@@ -16,6 +24,7 @@ use anyhow::{bail, Context, Result};
 use tenx_core::service::{self, Unit};
 
 const LABEL: &str = "io.github.aluedeke.tenx.web";
+const LOADER_LABEL: &str = "io.github.aluedeke.tenx.web.loader";
 const SYSTEMD_NAME: &str = "tenx-web.service";
 
 fn home() -> Result<PathBuf> {
@@ -28,6 +37,10 @@ fn log_path() -> Result<PathBuf> {
 
 fn plist_path() -> Result<PathBuf> {
     Ok(home()?.join("Library").join("LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+fn loader_path() -> Result<PathBuf> {
+    Ok(home()?.join("Library").join("LaunchAgents").join(format!("{LOADER_LABEL}.plist")))
 }
 
 fn systemd_path() -> Result<PathBuf> {
@@ -89,12 +102,15 @@ fn homebrew_program() -> Option<PathBuf> {
     program().ok()
 }
 
-/// (Re)load the LaunchAgent at `path`. Replacing an installed one: unload it
-/// first (fails harmlessly when it isn't loaded). `bootout` returns before
-/// the job is gone, and a `bootstrap` racing it fails with "Input/output
-/// error" — so wait for it to disappear, and retry the load a few times.
-fn reload_plist(path: &Path) -> Result<()> {
-    let domain = format!("gui/{}", uid());
+fn domain() -> String {
+    service::launchd_domain(uid())
+}
+
+/// Unload the service from `domain` if it is loaded there (fails harmlessly
+/// when it isn't). `bootout` returns before the job is gone, and a
+/// `bootstrap` racing it fails with "Input/output error" — so wait for it to
+/// disappear.
+fn unload_from(domain: &str) -> Result<()> {
     let target = format!("{domain}/{LABEL}");
     if run(Command::new("launchctl").args(["bootout", &target]))?.status.success() {
         for _ in 0..50 {
@@ -104,6 +120,22 @@ fn reload_plist(path: &Path) -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    Ok(())
+}
+
+/// Write the loader that puts the service into the user domain at each login.
+fn write_loader(service_plist: &Path) -> Result<()> {
+    let text = service::launchd_loader_plist(LOADER_LABEL, uid(), &service_plist.to_string_lossy());
+    write(&loader_path()?, &text)
+}
+
+/// (Re)load the LaunchAgent at `path` into the user domain, taking it out of
+/// the screen login's (an earlier release's) and the user domain first; the
+/// load is retried a few times (see [`unload_from`]).
+fn reload_plist(path: &Path) -> Result<()> {
+    let domain = domain();
+    unload_from(&service::old_launchd_domain(uid()))?;
+    unload_from(&domain)?;
     let mut attempt = 0;
     loop {
         match check(Command::new("launchctl").args(["bootstrap", &domain]).arg(path)) {
@@ -145,6 +177,7 @@ pub fn install(listen: &str, port: u16, dev_origins: &[String]) -> Result<()> {
     if cfg!(target_os = "macos") {
         let path = plist_path()?;
         write(&path, &service::launchd_plist(&unit))?;
+        write_loader(&path)?;
         reload_plist(&path)?;
         println!("installed {}", path.display());
     } else {
@@ -182,15 +215,33 @@ pub fn restart() -> Result<()> {
         // tenx can't be located, a plain restart is still the better answer.
         let path = plist_path()?;
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        // Installed by a release that ran it in the screen login's domain:
+        // rewrite it for the user domain (with the loader) and move it there.
+        let moved = service::with_background_session(&text);
+        let text = moved.clone().unwrap_or(text);
         let want = homebrew_program().map(|p| p.to_string_lossy().into_owned());
-        if let Some((have, want)) = want.and_then(|want| Some((service::launchd_program(&text).filter(|have| *have != want)?, want))) {
-            let Some(text) = service::with_launchd_program(&text, &want) else { bail!("{}: no ProgramArguments", path.display()) };
+        let repoint = want.and_then(|want| Some((service::launchd_program(&text).filter(|have| *have != want)?, want)));
+        if moved.is_some() || repoint.is_some() {
+            let text = match &repoint {
+                Some((_, want)) => service::with_launchd_program(&text, want).with_context(|| format!("{}: no ProgramArguments", path.display()))?,
+                None => text,
+            };
             write(&path, &text)?;
+            write_loader(&path)?;
             reload_plist(&path)?;
-            println!("restarted tenx web, now running {want} (was {have})");
+            if moved.is_some() {
+                println!("moved tenx web to launchd's user domain (the screen login's ends with a logout or a WindowServer crash)");
+            }
+            match repoint {
+                Some((have, want)) => println!("restarted tenx web, now running {want} (was {have})"),
+                None => println!("restarted tenx web"),
+            }
             return Ok(());
         }
-        let domain = format!("gui/{}", uid());
+        if !loader_path()?.exists() {
+            write_loader(&path)?;
+        }
+        let domain = domain();
         // Installed but not loaded (a failed load, a `bootout` by hand): load
         // it, which starts it.
         if !run(Command::new("launchctl").args(["kickstart", "-k", &format!("{domain}/{LABEL}")]))?.status.success() {
@@ -210,7 +261,12 @@ pub fn restart() -> Result<()> {
 pub fn uninstall() -> Result<()> {
     if cfg!(target_os = "macos") {
         let path = plist_path()?;
-        let _ = run(Command::new("launchctl").args(["bootout", &format!("gui/{}/{LABEL}", uid())]));
+        unload_from(&service::old_launchd_domain(uid()))?;
+        unload_from(&domain())?;
+        let loader = loader_path()?;
+        if loader.exists() {
+            std::fs::remove_file(&loader).with_context(|| format!("remove {}", loader.display()))?;
+        }
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             println!("removed {}", path.display());
@@ -238,9 +294,14 @@ pub fn status() -> Result<()> {
             println!("not installed (tenx web service install)");
             return Ok(());
         }
-        let out = run(Command::new("launchctl").args(["print", &format!("gui/{}/{LABEL}", uid())]))?;
+        let out = run(Command::new("launchctl").args(["print", &format!("{}/{LABEL}", domain())]))?;
         if !out.status.success() {
-            println!("installed ({}) but not loaded", path.display());
+            let old = format!("{}/{LABEL}", service::old_launchd_domain(uid()));
+            if run(Command::new("launchctl").args(["print", &old]))?.status.success() {
+                println!("installed ({}), running in {old}, which a logout ends: `tenx web service restart` moves it", path.display());
+            } else {
+                println!("installed ({}) but not loaded", path.display());
+            }
             return Ok(());
         }
         let text = String::from_utf8_lossy(&out.stdout);

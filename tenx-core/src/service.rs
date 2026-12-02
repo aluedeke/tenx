@@ -22,8 +22,27 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// `~/Library/LaunchAgents/<label>.plist`: started at login, restarted
-/// whenever it exits (at most every 10 s, so a port clash doesn't spin).
+/// The launchd domain the macOS service runs in: `user/<uid>`, which lives
+/// from boot to shutdown, not `gui/<uid>`, the screen login's. When
+/// WindowServer crashes macOS logs the screen session out, and that domain
+/// ends with every LaunchAgent in it, until someone logs in at the Mac again —
+/// seen twice in one afternoon (a test browser leaking window captures), with
+/// the user away from the Mac and `tenx web` the way to reach it.
+pub fn launchd_domain(uid: u32) -> String {
+    format!("user/{uid}")
+}
+
+/// The domain earlier releases loaded the service into, where an upgrade
+/// finds it and takes it out (`tenx web service install`/`restart`).
+pub fn old_launchd_domain(uid: u32) -> String {
+    format!("gui/{uid}")
+}
+
+/// `~/Library/LaunchAgents/<label>.plist`: restarted whenever it exits (at
+/// most every 10 s, so a port clash doesn't spin). `Background` keeps it out
+/// of the screen login's domain — the login would load a second copy there,
+/// which can't bind the port —, and only `launchctl bootstrap user/<uid>`
+/// loads it: [`launchd_loader_plist`] at login, `service install` at once.
 pub fn launchd_plist(u: &Unit) -> String {
     let mut args = format!("    <string>{}</string>\n", xml(&u.program));
     for a in &u.args {
@@ -54,6 +73,8 @@ pub fn launchd_plist(u: &Unit) -> String {
   <integer>10</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Background</string>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -63,6 +84,37 @@ pub fn launchd_plist(u: &Unit) -> String {
 "#,
         label = xml(&u.label),
         log = xml(&u.log),
+    )
+}
+
+/// `~/Library/LaunchAgents/<label>.plist` of the loader: an ordinary agent of
+/// the screen login, run once at each login, that loads the service
+/// ([`launchd_plist`], at `service`) into [`launchd_domain`] — launchd itself
+/// loads nothing there from `~/Library/LaunchAgents`. Loading one already
+/// loaded only fails, so it is safe to run again.
+pub fn launchd_loader_plist(label: &str, uid: u32, service: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/launchctl</string>
+    <string>bootstrap</string>
+    <string>{domain}</string>
+    <string>{service}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#,
+        label = xml(label),
+        domain = launchd_domain(uid),
+        service = xml(service),
     )
 }
 
@@ -132,6 +184,19 @@ pub fn with_launchd_program(plist: &str, program: &str) -> Option<String> {
     Some(format!("{}{}{}", &plist[..r.start], xml(program), &plist[r.end..]))
 }
 
+/// An installed plist from a release that ran the service in the screen
+/// login's domain, made loadable into [`launchd_domain`]: with
+/// `LimitLoadToSessionType` `Background`, everything else kept. `None` when
+/// it already says where it loads (`service restart` then leaves it alone),
+/// or isn't a plist.
+pub fn with_background_session(plist: &str) -> Option<String> {
+    if plist.contains("<key>LimitLoadToSessionType</key>") {
+        return None;
+    }
+    let end = plist.rfind("</dict>")?;
+    Some(format!("{}  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n{}", &plist[..end], &plist[end..]))
+}
+
 /// systemd's quoting for one word of `ExecStart=` / `Environment=`.
 fn systemd_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=,+@".contains(c)) {
@@ -175,6 +240,38 @@ mod tests {
         assert!(p.contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin</string>"));
         assert!(p.contains("<key>RunAtLoad</key>\n  <true/>") && p.contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(p.contains("<key>StandardErrorPath</key>\n  <string>/Users/a/.config/tenx/web.log</string>"));
+    }
+
+    #[test]
+    fn the_service_lives_in_the_user_domain_not_the_screen_logins() {
+        assert_eq!(launchd_domain(501), "user/501");
+        assert_eq!(old_launchd_domain(501), "gui/501");
+        // Without it the screen login would load a second copy into its own domain.
+        assert!(launchd_plist(&unit()).contains("<key>LimitLoadToSessionType</key>\n  <string>Background</string>"));
+    }
+
+    #[test]
+    fn an_older_plist_gets_the_background_session_and_keeps_the_rest() {
+        let old = launchd_plist(&unit()).replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", "");
+        let new = with_background_session(&old).unwrap();
+        assert!(new.contains("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n</dict>\n</plist>\n"));
+        assert_eq!(new.replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", ""), old);
+        assert_eq!(launchd_program(&new), launchd_program(&old));
+        // Already there (written by this release), or not a plist at all: left alone.
+        assert_eq!(with_background_session(&new), None);
+        assert_eq!(with_background_session("garbage"), None);
+    }
+
+    #[test]
+    fn the_loader_bootstraps_the_service_into_the_user_domain_at_login() {
+        let p = launchd_loader_plist("io.github.aluedeke.tenx.web.loader", 501, "/Users/a b/Library/LaunchAgents/x&y.plist");
+        assert!(p.contains("<string>io.github.aluedeke.tenx.web.loader</string>"));
+        assert!(p.contains(
+            "<string>/bin/launchctl</string>\n    <string>bootstrap</string>\n    <string>user/501</string>\n    <string>/Users/a b/Library/LaunchAgents/x&amp;y.plist</string>"
+        ));
+        assert!(p.contains("<key>RunAtLoad</key>\n  <true/>"));
+        // Runs once per login and exits: never kept alive, never a Background agent itself.
+        assert!(!p.contains("KeepAlive") && !p.contains("LimitLoadToSessionType"));
     }
 
     #[test]
