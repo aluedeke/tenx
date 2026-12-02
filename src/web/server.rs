@@ -494,6 +494,7 @@ async fn connection(app: Arc<App>, mut socket: WebSocket, want: Option<String>, 
         "session": tab.id,
         "host": host_name(),
         "version": env!("CARGO_PKG_VERSION"),
+        "build": super::assets::build_id(),
     });
     if socket.send(Message::Text(hello.to_string().into())).await.is_ok() {
         let _ = tab.input.send(Input::Attached { patch });

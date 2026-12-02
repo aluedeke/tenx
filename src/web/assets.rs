@@ -22,13 +22,18 @@ pub fn get(path: &str) -> Option<Response> {
     candidates.iter().find_map(|p| {
         let file = Page::get(p)?;
         let mime = file.metadata.mimetype().to_string();
-        // Next's hashed bundles never change under a name; the pages do.
-        let cache = if p.starts_with("_next/static/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+        // A page says which build it is (`tenx_core::web::with_build_meta`).
+        let body = if mime.starts_with("text/html") {
+            Body::from(tenx_core::web::with_build_meta(&file.data, build_id()))
+        } else {
+            Body::from(file.data.into_owned())
+        };
+        let cache = if tenx_core::web::immutable_asset(p) { "public, max-age=31536000, immutable" } else { "no-cache" };
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
             .header(header::CACHE_CONTROL, cache)
-            .body(Body::from(file.data.into_owned()))
+            .body(body)
             .ok()
     })
 }
@@ -37,4 +42,17 @@ pub fn get(path: &str) -> Option<Response> {
 pub fn text(path: &str) -> Option<String> {
     let file = Page::get(path.trim_start_matches('/'))?;
     String::from_utf8(file.data.into_owned()).ok()
+}
+
+/// The embedded page's build id (`tenx_core::web::build_id`), worked out
+/// once: the socket's `hello` carries it, and an open page that loaded
+/// another reloads itself.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let files: Vec<(String, [u8; 32])> = Page::iter()
+            .filter_map(|p| Page::get(&p).map(|f| (p.to_string(), f.metadata.sha256_hash())))
+            .collect();
+        tenx_core::web::build_id(files.iter().map(|(p, h)| (p.as_str(), *h)))
+    })
 }
