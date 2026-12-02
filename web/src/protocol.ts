@@ -63,7 +63,13 @@ export interface ApprovalView {
   /** The task whose agent asked (a row id and its title). */
   asked_by: { id: string; title: string } | null;
   why: string | null;
-  /** How long ago it asked, e.g. `5m`. */
+  /** On in the file but not what a person approved: an agent turned it on
+   * or changed it, or someone edited it by hand. It doesn't run meanwhile;
+   * deny pauses it. */
+  changed: boolean;
+  /** An agent asked; `false`: someone wrote the file on, nobody asked. */
+  asked: boolean;
+  /** How long ago it asked (or the file changed), e.g. `5m`. */
   age: string;
   /** The schedule file as written: what approving turns on. */
   text: string;

@@ -301,6 +301,9 @@ const SHIPPED_SKILLS: &[u64] = &[
     0x7f897720df837a95, // portable tenx: schedule approval in tenx web
     0xb4cd7bf74965ae64, // tenx: an agent runs only a schedule that is on
     0xfca25ee604940d9d, // portable tenx: an agent runs only a schedule that is on
+    0x3444caaf09a666ce, // tenx: don't edit a schedule's file, it stops until approved
+    0xe21f809e2287f52f, // portable tenx: don't edit a schedule's file, it stops until approved
+
 ];
 
 fn prompt_yes_no(question: &str) -> Result<bool> {

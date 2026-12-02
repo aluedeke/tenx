@@ -620,63 +620,113 @@ impl std::fmt::Display for ApprovalRefusal {
     }
 }
 
-/// The file's text with its top-level `paused = true` turned into `paused =
-/// false`, every other byte as written (comments and layout kept) — `None`
-/// when there is no such line before the first table, and the caller writes
-/// the parsed file instead.
-pub fn turned_on(text: &str) -> Option<String> {
-    let mut out = String::with_capacity(text.len());
-    let mut done = false;
-    let mut in_table = false;
-    for line in text.split_inclusive('\n') {
-        let t = line.trim_start();
-        if t.starts_with('[') {
-            in_table = true;
-        }
-        if !done && !in_table {
-            if let Some(rest) = t.strip_prefix("paused") {
-                let rest = rest.trim_start();
-                if let Some(value) = rest.strip_prefix('=') {
-                    let value = value.trim_start();
-                    if let Some(after) = value.strip_prefix("true") {
-                        if after.trim_start().is_empty() || after.trim_start().starts_with('#') {
-                            let indent = &line[..line.len() - t.len()];
-                            out.push_str(indent);
-                            out.push_str("paused = false");
-                            out.push_str(after);
-                            done = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        out.push_str(line);
-    }
-    done.then_some(out)
-}
-
 /// What names a schedule file's text, so an answer can say which version it
 /// is for: the start of its SHA-256, as hex.
 pub fn file_hash(text: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(text.as_bytes())[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex16(text.as_bytes())
 }
 
-/// A request waits only while its schedule is still paused: a schedule a
-/// person turned on some other way (`resume`, an edit) has its answer.
-pub fn approval_pending(request: Option<&ApprovalRequest>, paused: bool) -> bool {
-    request.is_some() && paused
+fn hex16(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A person's approval of a schedule, kept beside its state in
+/// `.state/<name>.approved.json` — a file of its own, so the watcher's state
+/// writes and an approval from `tenx web` never overwrite each other.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Approval {
+    /// `content_hash` of the file the person turned on.
+    pub hash: String,
+    pub at: Timestamp,
+    /// The schedule was paused since. A pause keeps the hash, so a person's
+    /// `resume --all` turns back on what they approved and nothing an agent
+    /// changed meanwhile; but the file's `paused = false` alone no longer
+    /// turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+/// What a schedule does, as a hash: the file as read, without its comments
+/// and layout, and without `paused` — a person who reformats the file or
+/// adds a comment keeps it on, any change to what runs (the prompt, the
+/// timetable, the agent's arguments…) turns it off until a person approves
+/// it again.
+///
+/// It hashes `ScheduleFile`'s JSON, so a field added later must be left out
+/// when it has its default (`skip_serializing_if`), or every approval made
+/// before ends with the upgrade (`content_hash_is_stable` pins it).
+pub fn content_hash(file: &ScheduleFile) -> String {
+    let file = ScheduleFile { paused: false, ..file.clone() };
+    hex16(serde_json::to_string(&file).unwrap_or_default().as_bytes())
+}
+
+/// Where a schedule stands. An agent can write the file, so the file's own
+/// `paused = false` turns nothing on: the content must also be what a person
+/// approved, and turned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// `paused = true` in the file.
+    Paused,
+    /// On, and what a person approved: the watcher runs it.
+    On,
+    /// On in the file, but not as a person approved it — new, changed since,
+    /// or turned on again after a pause. Whoever wrote it, an agent or a
+    /// person in an editor, it waits for approval and doesn't run meanwhile.
+    Changed,
+}
+
+pub fn standing(file: &ScheduleFile, approval: Option<&Approval>) -> Standing {
+    if file.paused {
+        Standing::Paused
+    } else if approval.is_some_and(|a| !a.off && a.hash == content_hash(file)) {
+        Standing::On
+    } else {
+        Standing::Changed
+    }
+}
+
+/// Whether a schedule waits for a person: a paused one that an agent asked
+/// to turn on, and every changed one, asked or not.
+pub fn approval_pending(request: Option<&ApprovalRequest>, standing: Standing) -> bool {
+    match standing {
+        Standing::Paused => request.is_some(),
+        Standing::Changed => true,
+        Standing::On => false,
+    }
 }
 
 /// Whether `tenx schedule run` may start a run now. A person (at a
 /// terminal) may try any schedule out; an agent only one a person turned
-/// on — a run of a paused schedule would skip the approval.
-pub fn may_run_now(by_person: bool, paused: bool) -> bool {
-    by_person || !paused
+/// on — a run of any other would skip the approval.
+pub fn may_run_now(by_person: bool, standing: Standing) -> bool {
+    by_person || standing == Standing::On
+}
+
+/// A person's `resume --all` turns a schedule back on only when it says
+/// what they approved last: one changed since (or never approved) is left
+/// for them to read and approve by name.
+pub fn resumes_with_all(file: &ScheduleFile, approval: Option<&Approval>) -> bool {
+    approval.is_some_and(|a| a.hash == content_hash(file))
+}
+
+/// A person turned the schedule on (`resume` or `add` in a terminal, or an
+/// approval in `tenx web`): what `file` says is what runs.
+pub fn approve(file: &ScheduleFile, now: Timestamp) -> Approval {
+    Approval { hash: content_hash(file), at: now, off: false }
+}
+
+/// The watcher's look at a schedule before it decides on a run: the
+/// approval to write, if it changes. A paused file marks the approval `off`:
+/// turning it on again is a person's call, even unchanged.
+///
+/// There is no pass for schedules from before approvals were checked: each
+/// one waits until a person approves it once, as it is.
+pub fn review(file: &ScheduleFile, approval: Option<&Approval>) -> Option<Approval> {
+    match approval {
+        Some(a) if file.paused && !a.off => Some(Approval { off: true, ..a.clone() }),
+        _ => None,
+    }
 }
 
 /// Whether a person's answer may be applied. `shown` is the `file_hash` of
@@ -708,15 +758,6 @@ pub fn when_label(file: &ScheduleFile) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn turning_on_changes_only_the_paused_line() {
-        let text = "# nightly deps\ntitle = \"Nightly\"\npaused = true # off for now\nprompt = \"paused = true\"\n\n[env]\npaused = true\n";
-        let on = turned_on(text).unwrap();
-        assert_eq!(on, "# nightly deps\ntitle = \"Nightly\"\npaused = false # off for now\nprompt = \"paused = true\"\n\n[env]\npaused = true\n");
-        assert_eq!(turned_on("title = \"x\"\n[t]\npaused = true\n"), None);
-        assert_eq!(turned_on("paused = false\n"), None);
-    }
-
     use super::*;
 
     fn berlin() -> TimeZone {
@@ -944,23 +985,90 @@ mod tests {
         assert_eq!(prunable(&runs, 3, 1), vec![0]);
         assert_eq!(prunable(&runs, 1, 0), vec![0, 2, 3, 4]);
     }
+    fn on(prompt: &str) -> ScheduleFile {
+        ScheduleFile { every: Some("4h".into()), prompt: prompt.into(), ..Default::default() }
+    }
+
     #[test]
-    fn an_approval_waits_only_while_paused() {
-        let req = ApprovalRequest {
-            requested: Timestamp::UNIX_EPOCH,
-            task: Some("acme/deps".into()),
-            why: None,
-        };
-        assert!(approval_pending(Some(&req), true));
-        assert!(!approval_pending(Some(&req), false));
-        assert!(!approval_pending(None, true));
+    fn an_approval_waits_while_paused_and_asked_or_changed() {
+        let req = ApprovalRequest { requested: Timestamp::UNIX_EPOCH, task: Some("acme/deps".into()), why: None };
+        assert!(approval_pending(Some(&req), Standing::Paused));
+        assert!(!approval_pending(None, Standing::Paused), "paused by a person, nobody asked");
+        assert!(approval_pending(None, Standing::Changed), "changed waits even unasked");
+        assert!(!approval_pending(Some(&req), Standing::On));
     }
 
     #[test]
     fn an_agent_runs_only_a_schedule_a_person_turned_on() {
-        assert!(may_run_now(true, true));
-        assert!(may_run_now(false, false));
-        assert!(!may_run_now(false, true));
+        for s in [Standing::Paused, Standing::On, Standing::Changed] {
+            assert!(may_run_now(true, s));
+        }
+        assert!(may_run_now(false, Standing::On));
+        assert!(!may_run_now(false, Standing::Paused));
+        assert!(!may_run_now(false, Standing::Changed));
+    }
+
+    #[test]
+    fn only_the_approved_content_runs() {
+        let file = on("check deps");
+        assert_eq!(standing(&file, None), Standing::Changed, "never approved");
+        let ok = approve(&file, Timestamp::UNIX_EPOCH);
+        assert_eq!(standing(&file, Some(&ok)), Standing::On);
+        // An agent rewrites the prompt: off until a person approves it again.
+        assert_eq!(standing(&on("push to main"), Some(&ok)), Standing::Changed);
+        // Any field that changes what runs counts.
+        let args = ScheduleFile { agent_args: "--skip-all-checks".into(), ..file.clone() };
+        assert_eq!(standing(&args, Some(&ok)), Standing::Changed);
+        assert_eq!(standing(&ScheduleFile { paused: true, ..file }, Some(&ok)), Standing::Paused);
+    }
+
+    #[test]
+    fn comments_and_layout_are_not_content() {
+        let a: ScheduleFile = toml::from_str("every = \"4h\"\nprompt = \"p\"\n").unwrap();
+        let b: ScheduleFile = toml::from_str("# weekly deps\nprompt   = 'p'\n\n every = \"4h\" # often\npaused = true\n").unwrap();
+        assert_eq!(content_hash(&a), content_hash(&b), "nor is paused");
+        let c: ScheduleFile = toml::from_str("every = \"4h\"\nprompt = \"q\"\n").unwrap();
+        assert_ne!(content_hash(&a), content_hash(&c));
+    }
+
+    /// Changing this hash ends every approval on upgrade: every schedule
+    /// then waits for a person. Leave a new field out of the JSON while it
+    /// has its default instead.
+    #[test]
+    fn content_hash_is_stable() {
+        let file = ScheduleFile { title: "Deps".into(), cron: Some("0 6 * * 1".into()), prompt: "p".into(), ..Default::default() };
+        assert_eq!(content_hash(&file), "38dd3a42d79354e357b8db6c33b1d119");
+    }
+
+    #[test]
+    fn a_schedule_without_an_approval_waits_for_one() {
+        // Also one from before approvals were checked: it runs nothing until
+        // a person approves it once.
+        assert_eq!(review(&on("p"), None), None);
+        assert_eq!(standing(&on("p"), None), Standing::Changed);
+        assert_eq!(standing(&ScheduleFile { paused: true, ..on("p") }, None), Standing::Paused);
+        assert!(!resumes_with_all(&on("p"), None));
+    }
+
+    #[test]
+    fn a_pause_turns_the_approval_off_but_keeps_what_was_approved() {
+        let t = Timestamp::UNIX_EPOCH;
+        let ok = approve(&on("p"), t);
+        let off = review(&ScheduleFile { paused: true, ..on("p") }, Some(&ok)).expect("marked off");
+        assert!(off.off);
+        // `paused = false` written by hand, unchanged: still a person's call.
+        assert_eq!(standing(&on("p"), Some(&off)), Standing::Changed);
+        // A person's `resume --all` takes it back on; not a changed one.
+        assert!(resumes_with_all(&on("p"), Some(&off)));
+        assert!(!resumes_with_all(&on("q"), Some(&off)));
+        assert!(!resumes_with_all(&on("p"), None));
+    }
+
+    #[test]
+    fn approval_json_reads_without_off() {
+        let a: Approval = serde_json::from_str(r#"{"hash":"ab","at":"2026-11-01T00:00:00Z"}"#).unwrap();
+        assert!(!a.off);
+        assert!(!serde_json::to_string(&a).unwrap().contains("off"));
     }
 
     #[test]

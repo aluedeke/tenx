@@ -37,3 +37,7 @@ base64 = "0.22"
 # civil and timestamp arithmetic here; the caller hands in the time zone
 # (the binary reads the system one), so nothing in this crate touches tzdb files.
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
+
+[dev-dependencies]
+# `schedule`: tests that comments and layout of a schedule file are no content.
+toml = "0.8"

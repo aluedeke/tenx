@@ -500,22 +500,17 @@ fn approval_notes(workspaces: &[Workspace]) -> Vec<(String, Note)> {
         .map(|p| {
             let title = p.title.clone();
             let id = p.request.task.clone().unwrap_or_default();
-            let slug = id
-                .split_once('/')
-                .map(|(_, s)| s.to_string())
-                .unwrap_or_default();
-            let reason = match &p.request.why {
-                Some(why) => format!(
-                    "schedule {} · {why}",
-                    tenx_core::schedule::when_label(&p.file)
-                ),
-                None => format!(
-                    "schedule {} · approve it to turn it on",
-                    tenx_core::schedule::when_label(&p.file)
-                ),
+            let slug = id.split_once('/').map(|(_, s)| s.to_string()).unwrap_or_default();
+            let when = tenx_core::schedule::when_label(&p.file);
+            let reason = match (&p.request.why, p.changed) {
+                (Some(why), _) => format!("schedule {when} · {why}"),
+                (None, true) => format!("schedule {when} · on in its file, but not as you approved it — off until you do"),
+                (None, false) => format!("schedule {when} · approve it to turn it on"),
             };
             (
-                format!("{}/schedules/{}", p.ws.dir.display(), p.name),
+                // What it says too: changed again while it waits (not just a
+                // comment), it is a new edge and notifies again.
+                format!("{}/schedules/{}#{}", p.ws.dir.display(), p.name, tenx_core::schedule::content_hash(&p.file)),
                 Note {
                     task: title,
                     workspace: p.ws.config.name.clone(),

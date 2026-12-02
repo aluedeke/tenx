@@ -86,7 +86,13 @@ pub(crate) struct ApprovalView {
     /// The task whose agent asked, when it asked from one.
     pub(crate) asked_by: Option<AskedBy>,
     pub(crate) why: Option<String>,
-    /// How long ago it asked, e.g. `5m`.
+    /// On in the file but not what a person approved — an agent turned it on
+    /// or changed it, or someone edited it by hand. It doesn't run until it
+    /// is approved; denying it pauses it.
+    pub(crate) changed: bool,
+    /// An agent asked: `asked_by` and `why` are its own, when it gave them.
+    pub(crate) asked: bool,
+    /// How long ago it asked (or the file changed), e.g. `5m`.
     pub(crate) age: String,
     /// The file as written: what approving turns on.
     pub(crate) text: String,
@@ -132,6 +138,8 @@ impl Column {
                             .unwrap_or_else(|| id.clone()),
                     }),
                     why: p.request.why.clone(),
+                    changed: p.changed,
+                    asked: p.asked,
                     age: tenx_core::time::format_age(p.request.requested.into()),
                     text: p.text.clone(),
                     hash: p.hash.clone(),

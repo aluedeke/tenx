@@ -153,7 +153,7 @@ const APPROVAL = {
   id: 'acme/nightly-deps', name: 'nightly-deps', title: 'Nightly deps', ws: 'acme', ws_color: '#7aa2f7',
   when: 'cron 0 6 * * 1-5', next: 'Tue 2026-12-02 06:00', prompt: 'Update the dependencies and open a PR.',
   target: null, repos: ['api'], agent: '', agent_args: "--permission-mode acceptEdits --allowedTools 'Bash(cargo *)'",
-  timeout: '45m', secrets: [], asked_by: { id: 'web/better-loading', title: 'Better loading indicators' }, why: 'keeps the lockfile fresh',
+  timeout: '45m', secrets: [], asked_by: { id: 'web/better-loading', title: 'Better loading indicators' }, why: 'keeps the lockfile fresh', changed: false, asked: true,
   age: '2m', text: 'title = "Nightly deps"\ncron = "0 6 * * 1-5"\npaused = true\n', hash: 'abc123',
 };
 /** Answers to `/schedules/answer`, per `mockapprove` cookie. */

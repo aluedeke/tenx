@@ -1900,12 +1900,24 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(runs("deps").is_empty(), "no run started");
-    // A person turns it on (by hand here; tenx web's Approve does the same).
-    fs::write(
-        schedules.join("deps.toml"),
-        file.replace("paused = true", "paused = false"),
-    )
-    .unwrap();
+    // Turned on by editing the file (as an agent could): still off, and
+    // listed as changed, waiting for approval.
+    fs::write(schedules.join("deps.toml"), file.replace("paused = true", "paused = false")).unwrap();
+    let out = h.tenx().args(["schedule", "run", "deps", "--ws-dir", &h.ws()]).output().unwrap();
+    assert!(!out.status.success(), "an edited file turns nothing on");
+    let list: serde_json::Value = serde_json::from_str(&ok(&["schedule", "list", "--json"])).unwrap();
+    assert_eq!(list[0]["changed"], true, "{list}");
+    tick();
+    assert!(runs("deps").is_empty(), "the watcher runs only what a person approved");
+    // A person approves what the file says now (tenx web's Approve and a
+    // terminal's `resume` record the same).
+    let approve = |name: &str| {
+        let text = fs::read_to_string(schedules.join(format!("{name}.toml"))).unwrap();
+        let file: tenx_core::schedule::ScheduleFile = toml::from_str(&text).unwrap();
+        let approval = tenx_core::schedule::approve(&file, jiff::Timestamp::now());
+        fs::write(schedules.join(format!(".state/{name}.approved.json")), serde_json::to_string(&approval).unwrap()).unwrap();
+    };
+    approve("deps");
 
     // run: a task of its own, its agent started on the prompt, off the list.
     ok(&["schedule", "run", "deps", "--ws-dir", &h.ws()]);
@@ -1933,6 +1945,7 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
 
     // A timeout: interrupted on the first pass past it, timed out once quiet.
     fs::write(schedules.join("slow.toml"), "title = \"Slow\"\nevery = \"1h\"\nprompt = \"take your time\"\nrepos = []\ntimeout = \"1s\"\npaused = false\n").unwrap();
+    approve("slow");
     ok(&["schedule", "run", "slow", "--ws-dir", &h.ws()]);
     let slow = runs("slow").pop().unwrap()["task"].as_str().unwrap().to_string();
     let slow_dir = h.root.join("ws/tasks").join(&slow);
@@ -1946,14 +1959,17 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
     tick();
     assert_eq!(runs("slow")[0]["outcome"]["kind"], "timed_out");
 
-    // On the timetable: every 30m, first seen 40m ago — one run is due. A
-    // paused schedule with the same timetable starts none.
+    // On the timetable: every 30m, first seen 40m ago — one run is due once
+    // a person approved it. A paused schedule with the same timetable starts
+    // none, and neither does one written on by hand.
     let seen = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(40)).to_string();
-    for (name, paused) in [("hourly", false), ("held", true)] {
+    for (name, paused) in [("hourly", false), ("held", true), ("sneaky", false)] {
         fs::write(schedules.join(format!("{name}.toml")), format!("every = \"30m\"\nprompt = \"tick\"\nrepos = []\npaused = {paused}\n")).unwrap();
         fs::write(schedules.join(format!(".state/{name}.json")), format!("{{\"created\": \"{seen}\"}}")).unwrap();
     }
+    approve("hourly");
     tick();
+    assert!(runs("sneaky").is_empty(), "written on by hand, never approved");
     let hourly = runs("hourly");
     assert_eq!(hourly.len(), 1, "{hourly:?}");
     assert!(h.root.join("ws/tasks").join(hourly[0]["task"].as_str().unwrap()).join(".tenx-run").is_file());

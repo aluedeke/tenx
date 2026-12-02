@@ -57,6 +57,8 @@ export function ScheduleApproval({ id, approval: live, loaded, touch, onClose }:
   useEffect(() => {
     if (!touch) ref.current?.focus();
   }, [touch]);
+  // On in its file without any agent asking: someone wrote it so.
+  const unasked = !!a && !a.asked;
 
   const send = async (answer: Answer) => {
     if (!a || busy || (answer === 'approve' && changed)) return;
@@ -118,18 +120,27 @@ export function ScheduleApproval({ id, approval: live, loaded, touch, onClose }:
           <>
             <section className="wf-sec">
               <div className="wf-ask">
-                {a.asked_by ? (
+                {unasked ? (
                   <>
-                    The agent in <span className="bright">{a.asked_by.title}</span> asks to run this on its own
+                    This schedule&apos;s file says on, but not as you approved it: it is new, or changed since — an
+                    agent may have written it. It stays off until you approve it; deny pauses it.
                   </>
                 ) : (
-                  'An agent asks to run this on its own'
+                  <>
+                    {a.asked_by ? (
+                      <>
+                        The agent in <span className="bright">{a.asked_by.title}</span> asks to run this on its own
+                      </>
+                    ) : (
+                      'An agent asks to run this on its own'
+                    )}
+                    , with nobody watching. It stays off until you approve it.
+                  </>
                 )}
-                , with nobody watching. It stays off until you approve it.
               </div>
               {a.why && <div className="wf-hint">why: {a.why}</div>}
               <div className="wf-hint">
-                asked {a.age} ago ·{' '}
+                {unasked ? 'changed' : 'asked'} {a.age} ago ·{' '}
                 <span style={{ color: a.ws_color }}>{a.ws}</span>
               </div>
             </section>
