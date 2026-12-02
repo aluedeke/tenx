@@ -88,6 +88,20 @@ pub fn is_awaited_shell(command: &str) -> bool {
     is_agent_shell(command) && !crate::taskservice::is_service_command(command)
 }
 
+/// Whether this session's turn is paused on background commands — the
+/// sessions [`settle_background`] looks at.
+pub fn waits_on_processes(s: &Session) -> bool {
+    s.status == SessionStatus::Busy && s.background == Some(Background::Processes)
+}
+
+/// Whether agent `pid` runs a command its turn waits for, from one process
+/// listing: `tree` as (pid, ppid) and each pid's command line. A child with
+/// no command line in `commands` is not one: [`is_awaited_shell`] needs the
+/// command line to say yes.
+pub fn runs_awaited_shell(pid: u32, tree: &[(u32, u32)], commands: &std::collections::HashMap<u32, String>) -> bool {
+    tree.iter().filter(|(_, ppid)| *ppid == pid).any(|(child, _)| commands.get(child).is_some_and(|c| is_awaited_shell(c)))
+}
+
 /// End the pauses nothing will end: a session left `busy` by a `Stop` that
 /// waited on commands ([`Background::Processes`]) whose agent no longer runs
 /// any (`has_shell`, by pid — [`is_awaited_shell`] over its child processes)
@@ -96,7 +110,7 @@ pub fn is_awaited_shell(command: &str) -> bool {
 /// had already finished.
 pub fn settle_background(sessions: &mut [Session], has_shell: &dyn Fn(u32) -> bool) {
     for s in sessions {
-        if s.status == SessionStatus::Busy && s.background == Some(Background::Processes) && !has_shell(s.pid) {
+        if waits_on_processes(s) && !has_shell(s.pid) {
             s.status = SessionStatus::Idle;
             s.background = None;
         }
@@ -665,7 +679,30 @@ pub fn resolve_task_state(task_dir: &Path, sessions: &[Session], signal: Signal)
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::time::Duration;
+
+    #[test]
+    fn an_awaited_shell_is_a_child_of_the_agent_with_a_shell_command() {
+        let shell = "/bin/zsh -c source /Users/a/.claude/shell-snapshots/snapshot-zsh-1.sh && make test";
+        let service = "/bin/zsh -c source /Users/a/.claude/shell-snapshots/snapshot-zsh-1.sh && tenx service -- npm run dev";
+        let tree = vec![(10, 1), (11, 10), (12, 10), (20, 1), (21, 20), (30, 1), (31, 30)];
+        let commands: std::collections::HashMap<u32, String> = [
+            (11, "npm exec @playwright/mcp@latest".to_string()),
+            (12, shell.to_string()),
+            (21, service.to_string()),
+            (40, shell.to_string()),
+        ]
+        .into();
+        assert!(runs_awaited_shell(10, &tree, &commands));
+        // A `tenx service` runs until stopped: no turn waits for it.
+        assert!(!runs_awaited_shell(20, &tree, &commands));
+        // A child whose command line wasn't read, and a pid with no children.
+        assert!(!runs_awaited_shell(30, &tree, &commands));
+        assert!(!runs_awaited_shell(99, &tree, &commands));
+        // Not a child of 10, though its command is a shell.
+        assert!(!runs_awaited_shell(1, &[(40, 2)], &commands));
+    }
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -985,6 +1022,7 @@ mod tests {
             paused(3, Some(Background::Other)),
             paused(4, None),
         ];
+        assert!(waits_on_processes(&s[0]) && !waits_on_processes(&s[2]));
         settle_background(&mut s, &|pid| pid == 2);
         let got: Vec<(SessionStatus, Option<Background>)> = s.iter().map(|s| (s.status, s.background)).collect();
         assert_eq!(
@@ -1000,6 +1038,8 @@ mod tests {
             ]
         );
         assert_eq!(resolve_task_state(Path::new(TASK), &s[..1], QUIET).status, TaskStatus::Done);
+        // Settled: nothing left to look at.
+        assert!(!waits_on_processes(&s[0]));
     }
 
     #[test]
