@@ -5,6 +5,14 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.51.1] - 2026-12-02
+
+### Fixed
+
+- **push:** Log refused iOS devices, retry the other APNs environment (#80)
+
+[0.51.1]: https://github.com/aluedeke/tenx/compare/v0.51.0...v0.51.1
+
 ## [0.51.0] - 2026-12-02
 
 ### Added
