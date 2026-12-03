@@ -15,6 +15,7 @@ import { VERSION as EMOJI_WIDTHS, widerEmoji } from '@/lib/emojiwidth';
 import { OBSIDIAN_TEXT_URL, isOpenableUrl, openExternal } from '@/lib/links';
 import { urlAt } from '@/lib/textlink';
 import { textEdit } from '@/lib/textdiff';
+import { cellHeight } from '@/lib/cellheight';
 import { Accumulator, FLING_STOP, LINES_PER_NOTCH, SCROLL_SLOP_PX, decay, wheelNotch } from '@/lib/touchscroll';
 import { SELECT_HOLD_MS, SelectGesture } from '@/lib/touchselect';
 
@@ -257,9 +258,10 @@ export const Terminal = forwardRef<TerminalHandle, Props>(function Terminal(prop
       let last = '';
       reportRef.current = () => {
         if (!xterm) return;
-        const size = sizeOf(xterm);
+        const rect = screenRect(xterm);
+        const size = sizeOf(xterm, rect);
         // One row's height, for the layout that hides the strip row.
-        if (size.rows && size.height) setCellHeight(host.current, size);
+        setCellHeight(host.current, xterm, rect);
         const key = `${size.cols}x${size.rows}/${size.width}x${size.height}`;
         if (key === last) return;
         last = key;
@@ -285,8 +287,7 @@ export const Terminal = forwardRef<TerminalHandle, Props>(function Terminal(prop
       pending.current = [];
       // The row height before the first fit: the layout that hides the
       // strip row needs it, or the first fit is at another size than the next.
-      const before = sizeOf(xterm);
-      if (before.rows && before.height) setCellHeight(host.current, before);
+      setCellHeight(host.current, xterm, screenRect(xterm));
       fit.fit();
       reportRef.current();
       observer = new ResizeObserver(() => {
@@ -339,17 +340,24 @@ interface Gesture {
   selecting: boolean;
 }
 
-/** The grid and the pixels it covers (the screen element is exactly the
- * cells: xterm sizes it to cols × cell width). */
 /** One row's height as `--cell-h`, on the terminal's parent (`.terminal-wrap`):
- * the tab bar beside the terminal sizes itself by it too (globals.css). */
-function setCellHeight(host: HTMLElement | null, size: TermSize) {
-  host?.parentElement?.style.setProperty('--cell-h', `${size.height / size.rows}px`);
+ * the tab bar beside the terminal sizes itself by it too (globals.css). The
+ * exact height (lib/cellheight), the same for every row count: one that
+ * changed with the count made a resize loop. */
+function setCellHeight(host: HTMLElement | null, xterm: XTerm, r: DOMRect | undefined) {
+  const h = cellHeight(r?.height ?? 0, xterm.rows, window.devicePixelRatio);
+  if (h !== null) host?.parentElement?.style.setProperty('--cell-h', `${h}px`);
 }
 
-function sizeOf(xterm: XTerm): TermSize {
-  const r = xterm.element?.querySelector('.xterm-screen')?.getBoundingClientRect();
+/** The grid and the pixels it covers (the screen element is exactly the
+ * cells: xterm sizes it to cols × cell width). */
+function sizeOf(xterm: XTerm, r: DOMRect | undefined = screenRect(xterm)): TermSize {
   return { cols: xterm.cols, rows: xterm.rows, width: Math.round(r?.width ?? 0), height: Math.round(r?.height ?? 0) };
+}
+
+/** The drawn screen's box (the cells), unrounded. */
+function screenRect(xterm: XTerm): DOMRect | undefined {
+  return xterm.element?.querySelector('.xterm-screen')?.getBoundingClientRect();
 }
 
 /** The cell under a point on the terminal, or null outside it. */
