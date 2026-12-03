@@ -5,6 +5,14 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.51.2] - 2026-12-03
+
+### Fixed
+
+- **web:** Stop the terminal flickering at the bottom of a task window (#86)
+
+[0.51.2]: https://github.com/aluedeke/tenx/compare/v0.51.1...v0.51.2
+
 ## [0.51.1] - 2026-12-02
 
 ### Fixed
