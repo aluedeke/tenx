@@ -22,8 +22,27 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// `~/Library/LaunchAgents/<label>.plist`: started at login, restarted
-/// whenever it exits (at most every 10 s, so a port clash doesn't spin).
+/// The launchd domain the macOS service runs in: `user/<uid>`, which lives
+/// from boot to shutdown, not `gui/<uid>`, the screen login's. When
+/// WindowServer crashes macOS logs the screen session out, and that domain
+/// ends with every LaunchAgent in it, until someone logs in at the Mac again —
+/// seen twice in one afternoon (a test browser leaking window captures), with
+/// the user away from the Mac and `tenx web` the way to reach it.
+pub fn launchd_domain(uid: u32) -> String {
+    format!("user/{uid}")
+}
+
+/// The domain earlier releases loaded the service into, where an upgrade
+/// finds it and takes it out (`tenx web service install`/`restart`).
+pub fn old_launchd_domain(uid: u32) -> String {
+    format!("gui/{uid}")
+}
+
+/// `~/Library/LaunchAgents/<label>.plist`: restarted whenever it exits (at
+/// most every 10 s, so a port clash doesn't spin). `Background` keeps it out
+/// of the screen login's domain — the login would load a second copy there,
+/// which can't bind the port —, and only `launchctl bootstrap user/<uid>`
+/// loads it: [`launchd_loader_plist`] at login, `service install` at once.
 pub fn launchd_plist(u: &Unit) -> String {
     let mut args = format!("    <string>{}</string>\n", xml(&u.program));
     for a in &u.args {
@@ -54,6 +73,8 @@ pub fn launchd_plist(u: &Unit) -> String {
   <integer>10</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Background</string>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -63,6 +84,37 @@ pub fn launchd_plist(u: &Unit) -> String {
 "#,
         label = xml(&u.label),
         log = xml(&u.log),
+    )
+}
+
+/// `~/Library/LaunchAgents/<label>.plist` of the loader: an ordinary agent of
+/// the screen login, run once at each login, that loads the service
+/// ([`launchd_plist`], at `service`) into [`launchd_domain`] — launchd itself
+/// loads nothing there from `~/Library/LaunchAgents`. Loading one already
+/// loaded only fails, so it is safe to run again.
+pub fn launchd_loader_plist(label: &str, uid: u32, service: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/launchctl</string>
+    <string>bootstrap</string>
+    <string>{domain}</string>
+    <string>{service}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#,
+        label = xml(label),
+        domain = launchd_domain(uid),
+        service = xml(service),
     )
 }
 
@@ -132,6 +184,78 @@ pub fn with_launchd_program(plist: &str, program: &str) -> Option<String> {
     Some(format!("{}{}{}", &plist[..r.start], xml(program), &plist[r.end..]))
 }
 
+/// The value of `LimitLoadToSessionType` when it is a single string, and
+/// where that string's text sits.
+fn session_type_span(plist: &str) -> Option<std::ops::Range<usize>> {
+    let key = plist.find("<key>LimitLoadToSessionType</key>")? + "<key>LimitLoadToSessionType</key>".len();
+    let rest = &plist[key..];
+    let open = rest.find('<')?;
+    let start = key + open + "<string>".len();
+    rest[open..].starts_with("<string>").then_some(())?;
+    let end = start + plist[start..].find("</string>")?;
+    Some(start..end)
+}
+
+/// An installed plist made loadable into [`launchd_domain`]: with
+/// `LimitLoadToSessionType` `Background`, everything else kept — added to a
+/// plist from a release that ran the service in the screen login's domain,
+/// or put in place of another single session type. `None` when it already
+/// says `Background`, or when it can't be changed safely (a list of types,
+/// not a plist).
+pub fn with_background_session(plist: &str) -> Option<String> {
+    if plist.contains("<key>LimitLoadToSessionType</key>") {
+        let r = session_type_span(plist)?;
+        return (plist[r.clone()].trim() != "Background").then(|| format!("{}Background{}", &plist[..r.start], &plist[r.end..]));
+    }
+    let end = plist.rfind("</dict>")?;
+    Some(format!("{}  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n{}", &plist[..end], &plist[end..]))
+}
+
+/// What `tenx web service restart` does with an installed plist.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestartPlan {
+    /// The plist to write before reloading, when it changes.
+    pub rewrite: Option<String>,
+    /// It ran in the screen login's domain and moves to the user domain.
+    pub moved: bool,
+    /// The program changes: (from, to).
+    pub repoint: Option<(String, String)>,
+}
+
+impl RestartPlan {
+    /// Unload and load again (the file changed), rather than a plain restart.
+    pub fn reloads(&self) -> bool {
+        self.rewrite.is_some()
+    }
+}
+
+/// [`RestartPlan`] for the installed `plist`, `want` being the program
+/// Homebrew's tenx wants it to run (see `service_program`), if any.
+/// `loaded_in_old_domain`: launchd has it in [`old_launchd_domain`] — then it
+/// is reloaded (which moves it) even when the file needs no change.
+pub fn restart_plan(plist: &str, want: Option<&str>, loaded_in_old_domain: bool) -> RestartPlan {
+    let moved_text = with_background_session(plist);
+    let text = moved_text.clone().unwrap_or_else(|| plist.to_string());
+    // Moved only into a domain that will take it: a file that doesn't end up
+    // saying Background (a list of session types) stays where it is.
+    let moved = says_background(&text) && (moved_text.is_some() || loaded_in_old_domain);
+    let repointed = want.and_then(|want| {
+        let have = launchd_program(&text).filter(|have| have != want)?;
+        Some(((have, want.to_string()), with_launchd_program(&text, want)?))
+    });
+    let (repoint, text) = match repointed {
+        Some((r, t)) => (Some(r), t),
+        None => (None, text),
+    };
+    let rewrite = (moved || repoint.is_some()).then_some(text);
+    RestartPlan { rewrite, moved, repoint }
+}
+
+/// The plist's `LimitLoadToSessionType` is the single string `Background`.
+pub fn says_background(plist: &str) -> bool {
+    session_type_span(plist).is_some_and(|r| plist[r].trim() == "Background")
+}
+
 /// systemd's quoting for one word of `ExecStart=` / `Environment=`.
 fn systemd_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=,+@".contains(c)) {
@@ -175,6 +299,74 @@ mod tests {
         assert!(p.contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin</string>"));
         assert!(p.contains("<key>RunAtLoad</key>\n  <true/>") && p.contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(p.contains("<key>StandardErrorPath</key>\n  <string>/Users/a/.config/tenx/web.log</string>"));
+    }
+
+    #[test]
+    fn the_service_lives_in_the_user_domain_not_the_screen_logins() {
+        assert_eq!(launchd_domain(501), "user/501");
+        assert_eq!(old_launchd_domain(501), "gui/501");
+        // Without it the screen login would load a second copy into its own domain.
+        assert!(launchd_plist(&unit()).contains("<key>LimitLoadToSessionType</key>\n  <string>Background</string>"));
+    }
+
+    #[test]
+    fn an_older_plist_gets_the_background_session_and_keeps_the_rest() {
+        let old = launchd_plist(&unit()).replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", "");
+        let new = with_background_session(&old).unwrap();
+        assert!(new.contains("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n</dict>\n</plist>\n"));
+        assert_eq!(new.replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", ""), old);
+        assert_eq!(launchd_program(&new), launchd_program(&old));
+        // Already there (written by this release), or not a plist at all: left alone.
+        assert_eq!(with_background_session(&new), None);
+        assert_eq!(with_background_session("garbage"), None);
+    }
+
+    #[test]
+    fn another_session_type_becomes_background() {
+        let aqua = launchd_plist(&unit()).replace("<string>Background</string>", "<string>Aqua</string>");
+        assert_eq!(with_background_session(&aqua).unwrap(), launchd_plist(&unit()));
+        // plutil's layout, tabs and all.
+        let tabs = "<dict>\n\t<key>LimitLoadToSessionType</key>\n\t<string>Background</string>\n</dict>";
+        assert_eq!(with_background_session(tabs), None);
+        // A list of session types is left alone: not ours to rewrite.
+        assert_eq!(with_background_session("<dict><key>LimitLoadToSessionType</key><array><string>Aqua</string></array></dict>"), None);
+    }
+
+    #[test]
+    fn restart_moves_repoints_or_just_restarts() {
+        let current = launchd_plist(&unit());
+        let old = current.replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", "");
+        // Nothing to change: a plain restart.
+        assert_eq!(restart_plan(&current, Some("/Users/a b/bin/tenx"), false), RestartPlan { rewrite: None, moved: false, repoint: None });
+        assert!(!restart_plan(&current, None, false).reloads());
+        // An older install: moved, file rewritten.
+        let p = restart_plan(&old, None, false);
+        assert!(p.moved && p.reloads() && p.repoint.is_none());
+        assert_eq!(p.rewrite, with_background_session(&old));
+        // The file is right, but launchd still has it in the screen login's domain: reload moves it.
+        let p = restart_plan(&current, None, true);
+        assert!(p.moved && p.rewrite.as_deref() == Some(current.as_str()));
+        // Both at once: one rewrite with the new program and the session type.
+        let p = restart_plan(&old, Some("/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx"), false);
+        assert_eq!(p.repoint, Some(("/Users/a b/bin/tenx".into(), "/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx".into())));
+        let text = p.rewrite.unwrap();
+        assert!(text.contains("<string>Background</string>"));
+        assert_eq!(launchd_program(&text).as_deref(), Some("/opt/homebrew/opt/tenx/tenx.app/Contents/MacOS/tenx"));
+        // A list of session types, loaded in the screen login's domain: not moved, the user domain would refuse it.
+        let list = old.replace("</dict>\n</plist>", "  <key>LimitLoadToSessionType</key>\n  <array><string>Aqua</string></array>\n</dict>\n</plist>");
+        assert_eq!(restart_plan(&list, None, true), RestartPlan { rewrite: None, moved: false, repoint: None });
+    }
+
+    #[test]
+    fn the_loader_bootstraps_the_service_into_the_user_domain_at_login() {
+        let p = launchd_loader_plist("io.github.aluedeke.tenx.web.loader", 501, "/Users/a b/Library/LaunchAgents/x&y.plist");
+        assert!(p.contains("<string>io.github.aluedeke.tenx.web.loader</string>"));
+        assert!(p.contains(
+            "<string>/bin/launchctl</string>\n    <string>bootstrap</string>\n    <string>user/501</string>\n    <string>/Users/a b/Library/LaunchAgents/x&amp;y.plist</string>"
+        ));
+        assert!(p.contains("<key>RunAtLoad</key>\n  <true/>"));
+        // Runs once per login and exits: never kept alive, never a Background agent itself.
+        assert!(!p.contains("KeepAlive") && !p.contains("LimitLoadToSessionType"));
     }
 
     #[test]
