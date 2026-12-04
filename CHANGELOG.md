@@ -5,6 +5,14 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.51.3] - 2026-12-04
+
+### Fixed
+
+- **web:** Keep the tenx web service running when the screen session ends (#85)
+
+[0.51.3]: https://github.com/aluedeke/tenx/compare/v0.51.2...v0.51.3
+
 ## [0.51.2] - 2026-12-03
 
 ### Fixed
