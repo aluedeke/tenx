@@ -1081,6 +1081,9 @@ pub fn rm_in(ws: &crate::workspace::Workspace, name: &str, force: bool) -> Resul
         let bare_path = crate::git::bare_repo_path(&bare_dir, repo_name);
         let worktree_path = task.path.join(repo_name);
         if bare_path.exists() {
+            // `tenx task cleanup` deletes several tasks at once, and two
+            // `branch -D` in one repo race on its refs.
+            let _lock = crate::git::lock_repo(&bare_dir, repo_name)?;
             // Best-effort: if the worktree was never registered (e.g. creation
             // failed mid-way), git remove will error but we still clean the dir.
             let branch = branch_to_delete(ws, &global, &worktree_path, &task.name);

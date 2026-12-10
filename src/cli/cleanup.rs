@@ -14,9 +14,10 @@
 //! `~/.local/share/tenx/archive/<workspace>/<slug>-<date>/` ([`archive`]):
 //! `TASK.md`, its own files, each repo's uncommitted changes as a patch plus
 //! its untracked files, and the commits no remote has as a git bundle. Only
-//! when all of that worked is the task deleted. `--review` walks through the
-//! tasks that need a look, one at a time, and archives and deletes the ones
-//! a person picks.
+//! when all of that worked is the task deleted. The tasks that need a look are
+//! asked about one at a time (after the plan's y/N, or alone with `--review`);
+//! the picked ones are archived and deleted. Deleting runs in the background,
+//! several tasks at once, while the questions go on.
 
 use crate::workspace::{Task, Workspace};
 use anyhow::Result;
@@ -371,8 +372,18 @@ pub struct Options {
 
 pub fn run(opts: Options) -> Result<()> {
     let (entries, unfetched) = gather(opts.rules)?;
+    let mut review_list: Vec<&Entry> = entries.iter().filter(|e| matches!(e.verdict, Verdict::Review(_))).collect();
+    review_list.sort_by_key(|e| e.last_active);
+    let terminal = std::io::stdin().is_terminal();
     if opts.review {
-        return review(entries, opts.rules, &unfetched);
+        if !terminal {
+            bail!("--review asks a person about each task: run it in a terminal");
+        }
+        if review_list.is_empty() {
+            println!("No task needs a look.");
+            return Ok(());
+        }
+        return clean(&entries, &[], Some(&review_list), opts.rules, &unfetched);
     }
     let facts: Vec<_> = entries.iter().map(|e| (e.verdict.clone(), e.last_active)).collect();
     let chosen = cleanup::plan(&facts, opts.keep);
@@ -391,10 +402,8 @@ pub fn run(opts: Options) -> Result<()> {
     );
     let age = |e: &Entry| e.last_active.map(tenx_core::time::format_age).unwrap_or_else(|| "?".into());
 
-    let mut review_list: Vec<&Entry> = entries.iter().filter(|e| matches!(e.verdict, Verdict::Review(_))).collect();
-    review_list.sort_by_key(|e| e.last_active);
     if !review_list.is_empty() {
-        println!("\nNeed a look (not deleted; `tenx task cleanup --review` goes through them one by one):");
+        println!("\nNeed a look (not deleted unless you pick them; `tenx task cleanup --review` asks about each):");
         for e in &review_list {
             println!("  {:<50} {:>4}  {}", e.label(), age(e), e.verdict.reason());
         }
@@ -410,68 +419,51 @@ pub fn run(opts: Options) -> Result<()> {
             Some(k) if total <= k => println!("\n{total} tasks, at most {k} wanted: nothing to delete."),
             _ => println!("\nNothing is safe to delete."),
         }
-        return Ok(());
-    }
-    println!("\nTo delete ({}), longest idle first; [archive] = saved to {} first:", chosen.len(), archive_root().map(|p| p.display().to_string()).unwrap_or_default());
-    for &i in &chosen {
-        let e = &entries[i];
-        let mark = if matches!(e.verdict, Verdict::Archive(_)) { "[archive] " } else { "" };
-        println!("  {:<50} {:>4}  {mark}{}", e.label(), age(e), e.verdict.reason());
-    }
-    let left = total - chosen.len();
-    match opts.keep {
-        Some(k) if left > k => println!("\nThat leaves {left} tasks, {} more than {k}: the rest need a look or are in use.", left - k),
-        _ => println!("\nThat leaves {left} tasks."),
+    } else {
+        println!("\nTo delete ({}), longest idle first; [archive] = saved to {} first:", chosen.len(), archive_root().map(|p| p.display().to_string()).unwrap_or_default());
+        for &i in &chosen {
+            let e = &entries[i];
+            let mark = if matches!(e.verdict, Verdict::Archive(_)) { "[archive] " } else { "" };
+            println!("  {:<50} {:>4}  {mark}{}", e.label(), age(e), e.verdict.reason());
+        }
+        let left = total - chosen.len();
+        match opts.keep {
+            Some(k) if left > k => println!("\nThat leaves {left} tasks, {} more than {k}: the rest need a look or are in use.", left - k),
+            _ => println!("\nThat leaves {left} tasks."),
+        }
     }
 
     if opts.dry_run {
         return Ok(());
     }
-    if !opts.yes {
-        if !std::io::stdin().is_terminal() {
-            println!("Nothing deleted: run with --yes to delete without a terminal.");
-            return Ok(());
-        }
-        eprint!("delete {} tasks (worktrees, branches, task directories)? [y/N] ", chosen.len());
-        std::io::stderr().flush()?;
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        if !line.trim().eq_ignore_ascii_case("y") {
-            eprintln!("aborted");
-            return Ok(());
-        }
+    if opts.yes {
+        return clean(&entries, &chosen, None, opts.rules, &unfetched);
     }
+    if !terminal {
+        println!("Nothing deleted: run with --yes to delete without a terminal.");
+        return Ok(());
+    }
+    let go = !chosen.is_empty() && ask(&format!("delete {} tasks (worktrees, branches, task directories)? [y/N] ", chosen.len()))?;
+    let review_now = !review_list.is_empty()
+        && ask(&format!(
+            "go through the {} tasks that need a look now{}? [y/N] ",
+            review_list.len(),
+            if go { " (the deleting runs meanwhile)" } else { "" }
+        ))?;
+    if !go && !review_now {
+        eprintln!("nothing deleted");
+        return Ok(());
+    }
+    clean(&entries, if go { &chosen } else { &[] }, review_now.then_some(&review_list[..]), opts.rules, &unfetched)
+}
 
-    // Read again: an agent may have started, or a file changed, since.
-    let (mut deleted, mut skipped) = (0, 0);
-    for &i in &chosen {
-        let e = &entries[i];
-        let now = match recheck(e, opts.rules, &unfetched) {
-            Ok(v) => v,
-            Err(err) => Verdict::Keep(format!("could not check again: {err:#}")),
-        };
-        if !now.removes() {
-            println!("skipped {}: {}", e.label(), now.reason());
-            skipped += 1;
-            continue;
-        }
-        match remove(e, matches!(now, Verdict::Archive(_))) {
-            Ok(Some(dir)) => {
-                println!("deleted {} (archived in {})", e.label(), dir.display());
-                deleted += 1;
-            }
-            Ok(None) => {
-                println!("deleted {}", e.label());
-                deleted += 1;
-            }
-            Err(err) => {
-                eprintln!("! {}: {err:#}", e.label());
-                skipped += 1;
-            }
-        }
-    }
-    println!("\nDeleted {deleted} tasks{}; {} left.", if skipped > 0 { format!(", skipped {skipped}") } else { String::new() }, total - deleted);
-    Ok(())
+/// A y/N question on the terminal.
+fn ask(question: &str) -> Result<bool> {
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("y"))
 }
 
 /// Delete a task, archiving it first when asked. Returns the archive.
@@ -481,20 +473,130 @@ fn remove(e: &Entry, archive_first: bool) -> Result<Option<PathBuf>> {
     Ok(dir)
 }
 
-/// `--review`: each task that needs a look, longest idle first, with what
-/// keeps it; archive and delete it, skip it, or stop.
-fn review(entries: Vec<Entry>, rules: Rules, unfetched: &std::collections::HashSet<PathBuf>) -> Result<()> {
-    if !std::io::stdin().is_terminal() {
-        bail!("--review asks a person about each task: run it in a terminal");
+/// Why a task is on the delete queue.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// In the plan: deleted if it still `removes()`.
+    Planned,
+    /// Picked in the review: archived and deleted unless it is in use now.
+    Reviewed,
+}
+
+/// How many tasks are deleted at once. Each archives, asks GitHub and runs
+/// git; `rm_in` locks a repo for its own few git calls.
+const WORKERS: usize = 6;
+
+/// Check one queued task again and delete it. The line to print, and whether
+/// it was deleted.
+fn clean_one(e: &Entry, pick: Pick, rules: Rules, unfetched: &std::collections::HashSet<PathBuf>) -> (bool, String) {
+    // Read again: an agent may have started, or a file changed, since.
+    let now = recheck(e, rules, unfetched).unwrap_or_else(|err| Verdict::Keep(format!("could not check again: {err:#}")));
+    let go = match pick {
+        Pick::Planned => now.removes(),
+        Pick::Reviewed => !matches!(now, Verdict::Keep(_)),
+    };
+    if !go {
+        return (false, format!("kept {}: {}", e.label(), now.reason()));
     }
-    let mut list: Vec<&Entry> = entries.iter().filter(|e| matches!(e.verdict, Verdict::Review(_))).collect();
-    list.sort_by_key(|e| e.last_active);
-    if list.is_empty() {
-        println!("No task needs a look.");
-        return Ok(());
+    let archive_first = matches!(pick, Pick::Reviewed) || matches!(now, Verdict::Archive(_));
+    match remove(e, archive_first) {
+        Ok(Some(dir)) => (true, format!("deleted {} (archived in {})", e.label(), dir.display())),
+        Ok(None) => (true, format!("deleted {}", e.label())),
+        Err(err) => (false, format!("! {}: {err:#}", e.label())),
     }
-    let total = entries.len();
-    let mut deleted = 0;
+}
+
+/// What the workers did. While the review asks questions their lines are
+/// held, so they don't land in the middle of a question.
+struct Report {
+    live: bool,
+    held: Vec<String>,
+    deleted: usize,
+    kept: usize,
+}
+
+impl Report {
+    fn say(&mut self, line: String) {
+        if self.live {
+            println!("{line}");
+        } else {
+            self.held.push(line);
+        }
+    }
+}
+
+/// Delete the `planned` tasks, [`WORKERS`] at a time, in the background. With
+/// a `review` list, ask about each of its tasks meanwhile — longest idle
+/// first — and queue the picked ones too; then wait for the rest.
+fn clean<'a>(
+    entries: &'a [Entry],
+    planned: &[usize],
+    review: Option<&[&'a Entry]>,
+    rules: Rules,
+    unfetched: &std::collections::HashSet<PathBuf>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (tx, rx) = std::sync::mpsc::channel::<(&'a Entry, Pick)>();
+    let rx = std::sync::Mutex::new(rx);
+    let (queued, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let report = std::sync::Mutex::new(Report { live: review.is_none(), held: Vec::new(), deleted: 0, kept: 0 });
+    let asked = std::thread::scope(|s| -> Result<()> {
+        for _ in 0..WORKERS {
+            s.spawn(|| {
+                loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok((e, pick)) = job else { break };
+                    let (deleted, line) = clean_one(e, pick, rules, unfetched);
+                    let mut r = report.lock().unwrap();
+                    if deleted {
+                        r.deleted += 1;
+                    } else {
+                        r.kept += 1;
+                    }
+                    r.say(line);
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let send = |e: &'a Entry, pick: Pick| {
+            queued.fetch_add(1, Ordering::Relaxed);
+            // The workers outlive this loop: a send fails only if they all died.
+            let _ = tx.send((e, pick));
+        };
+        for &i in planned {
+            send(&entries[i], Pick::Planned);
+        }
+        let asked = match review {
+            Some(list) => ask_each(list, |e| send(e, Pick::Reviewed), || {
+                let (d, q) = (done.load(Ordering::Relaxed), queued.load(Ordering::Relaxed));
+                (q > 0).then(|| format!(" (deleting: {d}/{q} done)"))
+            }),
+            None => Ok(()),
+        };
+        drop(tx);
+        let mut r = report.lock().unwrap();
+        let waiting = queued.load(Ordering::Relaxed) - done.load(Ordering::Relaxed);
+        if !r.live {
+            println!();
+            for line in r.held.drain(..) {
+                println!("{line}");
+            }
+            r.live = true;
+        }
+        if waiting > 0 {
+            println!("… {waiting} more to go");
+        }
+        asked
+    });
+    let r = report.into_inner().unwrap();
+    let left = entries.len() - r.deleted;
+    println!("\nDeleted {} tasks{}; {left} left.", r.deleted, if r.kept > 0 { format!(", kept {}", r.kept) } else { String::new() });
+    asked
+}
+
+/// The review's questions: each task's reasons and todos, then archive and
+/// delete (`pick`), skip, or stop asking. `status` is appended to the prompt.
+fn ask_each<'a>(list: &[&'a Entry], mut pick: impl FnMut(&'a Entry), status: impl Fn() -> Option<String>) -> Result<()> {
     for (n, e) in list.iter().enumerate() {
         let age = e.last_active.map(tenx_core::time::format_age).unwrap_or_else(|| "?".into());
         println!("\n[{}/{}] {}  —  {}", n + 1, list.len(), e.task.display_name, e.label());
@@ -508,7 +610,7 @@ fn review(entries: Vec<Entry>, rules: Rules, unfetched: &std::collections::HashS
             println!("  todos {}/{} done{}", t.done, t.total, t.open.first().map(|o| format!(", next: {o}")).unwrap_or_default());
         }
         loop {
-            eprint!("  [a]rchive and delete, [s]kip, [q]uit? ");
+            eprint!("  [a]rchive and delete, [s]kip, [q]uit asking{}? ", status().unwrap_or_default());
             std::io::stderr().flush()?;
             let mut line = String::new();
             if std::io::stdin().lock().read_line(&mut line)? == 0 {
@@ -516,31 +618,15 @@ fn review(entries: Vec<Entry>, rules: Rules, unfetched: &std::collections::HashS
             }
             match line.trim() {
                 "a" => {
-                    // Not while it is in use: an agent may have started since.
-                    let now = recheck(e, rules, unfetched).unwrap_or_else(|err| Verdict::Keep(format!("could not check again: {err:#}")));
-                    if let Verdict::Keep(why) = now {
-                        println!("  kept: {why}");
-                    } else {
-                        match remove(e, true) {
-                            Ok(dir) => {
-                                deleted += 1;
-                                println!("  deleted, archived in {}", dir.map(|d| d.display().to_string()).unwrap_or_default());
-                            }
-                            Err(err) => eprintln!("  ! {err:#}"),
-                        }
-                    }
+                    pick(e);
                     break;
                 }
                 "s" | "" => break,
-                "q" => {
-                    println!("\nDeleted {deleted}; {} tasks left.", total - deleted);
-                    return Ok(());
-                }
+                "q" => return Ok(()),
                 _ => {}
             }
         }
     }
-    println!("\nDeleted {deleted}; {} tasks left.", total - deleted);
     Ok(())
 }
 

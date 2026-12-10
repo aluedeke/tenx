@@ -1012,8 +1012,9 @@ pub enum TaskCommands {
         /// Never archive: such tasks are listed as needing a look.
         #[arg(long)]
         no_archive: bool,
-        /// Go through the tasks that need a look one at a time: archive and
-        /// delete, or skip.
+        /// Only go through the tasks that need a look, one at a time: archive
+        /// and delete, or skip. The picked ones are deleted in the background
+        /// while the questions go on.
         #[arg(long, conflicts_with_all = ["dry_run", "yes", "keep"])]
         review: bool,
         /// Print what would be deleted, delete nothing.
