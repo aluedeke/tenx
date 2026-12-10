@@ -1,6 +1,7 @@
 pub mod agentlog;
 pub mod agentnotify;
 pub mod agentview;
+pub mod cleanup;
 pub mod doctor;
 pub mod hooks;
 pub mod adhoc;
@@ -980,6 +981,51 @@ pub enum TaskCommands {
         name: String,
         #[arg(long)]
         ws_dir: Option<String>,
+    },
+    /// Delete finished tasks across every workspace — only those whose work is
+    /// saved elsewhere
+    ///
+    /// A task is deleted only when nothing in it would be lost: every repo's
+    /// worktree is clean and its commits are merged (a merged PR), pushed, or
+    /// none; no open PR; no files of its own beside the repos; not pinned, not
+    /// open in a window, no agent at work, and untouched for `--min-idle`.
+    /// Tasks that are not in use but fail one of these are listed as "need a
+    /// look" with the reason — unless untouched for `--archive-after`: then
+    /// what it would lose is archived first. Asks before deleting; scheduled
+    /// runs are left to their schedule.
+    Cleanup {
+        /// Delete only as many tasks as it takes to get down to N in total,
+        /// the longest idle first.
+        #[arg(long, value_name = "N")]
+        keep: Option<usize>,
+        /// How long a task must have been untouched (agent transcript,
+        /// TASK.md, last commit). "<N><unit>", e.g. "3d", "14d". Default: 7d.
+        #[arg(long)]
+        min_idle: Option<String>,
+        /// Tasks untouched this long are deleted even when they hold
+        /// uncommitted changes, local-only commits or files of their own —
+        /// after those are saved to ~/.local/share/tenx/archive. An open PR,
+        /// merge conflicts or a broken worktree still need a person.
+        /// Default: 30d.
+        #[arg(long, conflicts_with = "no_archive")]
+        archive_after: Option<String>,
+        /// Never archive: such tasks are listed as needing a look.
+        #[arg(long)]
+        no_archive: bool,
+        /// Only go through the tasks that need a look, one at a time: archive
+        /// and delete, or skip. The picked ones are deleted in the background
+        /// while the questions go on.
+        #[arg(long, conflicts_with_all = ["dry_run", "yes", "keep"])]
+        review: bool,
+        /// Print what would be deleted, delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Also list the tasks kept because they are in use.
+        #[arg(long, short)]
+        verbose: bool,
     },
     /// Close idle task windows across every workspace, freeing the claude process each holds
     ///

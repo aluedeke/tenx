@@ -191,6 +191,8 @@ tenx task rm <NAME>
 tenx task pin|unpin <NAME>
 tenx task agent <SLUG> [AGENT]  show or set its agent [--args ".." | --clear-args] [--[no-]confirm-dev-channels]
 tenx task sweep          close windows nobody is waiting on [--after 8h] [--idle-after 15m] [--dry-run]
+tenx task cleanup        delete finished tasks whose work is saved elsewhere [--keep N] [--min-idle 7d]
+                         [--archive-after 30d | --no-archive] [--review] [--dry-run] [--yes]
 tenx agent restart       restart every open task's agent in place [TASK..] [--now] [--timeout 30m] [--dry-run]
 tenx tmux reload         load this tenx's tmux config into the running server
 tenx tmux restart        stop the tmux server and build it again as it was [--now] [--timeout 30m] [--dry-run]
@@ -378,6 +380,18 @@ It is not for a browser: it takes a bearer token of its own (`~/.config/tenx/mcp
 Every open task window holds a resident `claude` process. `tenx task sweep` closes windows nobody is waiting on: idle tasks once they have been quiet for `--idle-after` (default 15m), finished tasks after `--after` (default 8h). A task's window is the one its panes are actually in, never just one that shares its slug — the same task name in two workspaces must not close the wrong session. It never touches the current window, a pinned task, or a task that is blocked or working, and it deletes nothing. The home column runs a rate-limited sweep in the background. `tenx task pin` exempts a task.
 
 After an agent update, or a change to its config, `tenx agent restart` restarts the agent in every open task window without losing anything tenx shows. Only the agent's pane is replaced (`tmux respawn-pane`), so the window, its other panes and its layout stay. The conversation is resumed by its session id (`claude --resume`, `codex resume`, `pi --session`), not "the newest one in this folder". Each task is restarted as soon as it is quiet: a running turn or an open permission prompt is waited out, up to `--timeout`, and `--now` skips the wait and tells the interrupted agents to continue. A task that was done keeps its age. An agent that asks for the restart itself is restarted last and continues on its own. Closed tasks are left alone; they start the new version when opened.
+
+
+### Cleanup
+
+Sweep closes windows; tasks themselves stay until you delete them. `tenx task cleanup` deletes them across every workspace, but only what can go without losing work. It reads every worktree's git state live and sorts each task into one of four groups:
+
+- **Safe to delete**: every repo is clean (untracked files included, whatever `status.showUntrackedFiles` says, and files git ignores unless they are build output, caches or plain-text secrets), and every commit is on the remote (after a fresh `git fetch --prune` of every repo) or in a merged PR. No open PR (asked from GitHub again, not the watcher's cache), no files of its own beside the repos.
+- **Archive and delete**: untouched for `--archive-after` (default 30 days), and what it would lose can be saved: its own files, uncommitted changes, commits no remote has. These go to `~/.local/share/tenx/archive/<workspace>/<task>-<date>/` first (a patch, the untracked and ignored files, a git bundle of the branch since it left the default branch, `TASK.md`, and a `ARCHIVE.md` that says how to restore each; the task's own files under `files/`); the task is deleted only when that worked. Plain-text secrets (`.env*`, `*secret*`, keys) are never archived: like tenx's released secrets, they are deleted with the task.
+- **Needs a look**: an open PR, merge conflicts, a worktree git cannot read, or something to save in a task younger than `--archive-after`. Listed with the reason, and after the plan's question tenx offers to go through them one at a time (archive and delete, or skip); `--review` does only that.
+- **In use**: pinned, open in a window, an agent session alive (working, waiting or done), a `tenx pr wait`, secrets asked for, or touched within `--min-idle` (default 7 days: the agent's transcript, `TASK.md`, the last commit, a changed file).
+
+It deletes the longest idle first; `--keep 50` stops once 50 tasks are left. It asks before deleting (`--yes` doesn't), `--dry-run` only prints the plan, and every task is checked again right before it is deleted. The deleting runs in the background, six tasks at a time, so the questions about the tasks that need a look go on meanwhile; what it deleted or kept is printed after the last answer. Scheduled runs are left to their schedule.
 
 ## Agent integration
 
