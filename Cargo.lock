@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "tenx-cli"
-version = "0.51.3"
+version = "0.52.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "tenx-core"
-version = "0.51.3"
+version = "0.52.0"
 dependencies = [
  "aes-gcm",
  "base64",
