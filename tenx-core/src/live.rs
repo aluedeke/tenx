@@ -121,6 +121,10 @@ pub struct PrInfo {
     /// Review threads not resolved yet.
     #[serde(default)]
     pub unresolved: u32,
+    /// The commit the PR's branch pointed at last (`headRefOid`): what a
+    /// merged PR took in, for `tenx task cleanup`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head: String,
 }
 
 impl PrInfo {

@@ -354,6 +354,16 @@ fn run() -> Result<()> {
             TaskCommands::Unpin { name, ws_dir } => {
                 cli::task::unpin(ws_dir.as_deref(), &name)?;
             }
+            TaskCommands::Cleanup { keep, min_idle, archive_after, no_archive, review, dry_run, yes, verbose } => {
+                let min_idle = min_idle.as_deref().map(cli::task::parse_duration).transpose()?.unwrap_or(cli::cleanup::DEFAULT_MIN_IDLE);
+                let archive_after = match (no_archive, archive_after.as_deref()) {
+                    (true, _) => None,
+                    (false, Some(d)) => Some(cli::task::parse_duration(d)?),
+                    (false, None) => Some(cli::cleanup::DEFAULT_ARCHIVE_AFTER),
+                };
+                let rules = cli::cleanup::Rules { min_idle, archive_after };
+                cli::cleanup::run(cli::cleanup::Options { keep, rules, review, yes, dry_run, verbose })?;
+            }
             TaskCommands::Sweep { after, idle_after, dry_run } => {
                 let after = after.as_deref().map(cli::task::parse_duration).transpose()?;
                 let idle_after = idle_after.as_deref().map(cli::task::parse_duration).transpose()?;

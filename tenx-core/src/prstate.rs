@@ -74,7 +74,7 @@ pub fn pr_ref(url: &str) -> Option<PrRef> {
     Some(PrRef { repo: Repo { owner: owner.into(), name: name.into() }, number })
 }
 
-const FIELDS: &str = "number title url state isDraft reviewDecision headRepositoryOwner { login } \
+const FIELDS: &str = "number title url state isDraft reviewDecision headRefOid headRepositoryOwner { login } \
 comments { totalCount } \
 reviewThreads(first: 100) { totalCount nodes { isResolved } } \
 commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { \
@@ -155,6 +155,7 @@ pub fn summarize(repo: &str, pr: &serde_json::Value) -> Option<PrInfo> {
         checks_pending: pending,
         comments: pr["comments"]["totalCount"].as_u64().unwrap_or(0) as u32 + threads["totalCount"].as_u64().unwrap_or(0) as u32,
         unresolved,
+        head: pr["headRefOid"].as_str().unwrap_or("").to_string(),
     })
 }
 

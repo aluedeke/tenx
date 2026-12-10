@@ -7,6 +7,7 @@
 //! data, so it can be tested with fixtures and reused by any future front end.
 
 pub mod claude_agent;
+pub mod cleanup;
 pub mod codex;
 pub mod dictation;
 pub mod dialog;
