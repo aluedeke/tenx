@@ -1554,6 +1554,8 @@ fn tmux_restart_rebuilds_the_session() {
     fs::write(h.root.join("bin/claude"), script).unwrap();
     // Something only the old server's environment has.
     h.tmux_out(&["setenv", "-g", "TENX_E2E_MARK", "kept"]);
+    // …and a pane id of some other tmux, which must not survive the restart.
+    h.tmux_out(&["setenv", "-g", "TMUX_PANE", "%99"]);
 
     let out = h.tenx().args(["task", "new", "Rb", "--ws-dir", &h.ws()]).output().unwrap();
     assert!(out.status.success(), "task new: {}", String::from_utf8_lossy(&out.stderr));
@@ -1610,6 +1612,7 @@ fn tmux_restart_rebuilds_the_session() {
     assert!(panes.lines().all(|l| l.ends_with(&format!("|{}", task_dir.display()))), "task stamp: {panes}");
     assert!(panes.contains("nvim TASK.md"), "{panes}");
     assert_eq!(h.tmux_out(&["show-environment", "-g", "TENX_E2E_MARK"]).trim(), "TENX_E2E_MARK=kept");
+    assert!(!h.tmux_out(&["show-environment", "-g"]).contains("TMUX_PANE"), "no foreign pane id");
 
     wait("the follow-up", &|| {
         let new = pid_of(Some(&pid)).unwrap();

@@ -346,6 +346,13 @@ set -g @tenx_version "{version}"
 set -su terminal-overrides
 set -su terminal-features
 
+# A server copies the environment it was started with into its global one,
+# which run-shell jobs inherit. Started from inside another tmux, that holds
+# the other server's TMUX and TMUX_PANE: a pane id that names some other pane
+# here. tmux sets both itself for every pane and job.
+set-environment -gu TMUX
+set-environment -gu TMUX_PANE
+
 set -g default-terminal "tmux-256color"
 set -ga terminal-overrides ",*:Tc"
 # No "faint" (SGR 2): terminals draw it at half brightness, and agents use
@@ -1340,6 +1347,13 @@ mod tests {
         // Cargo.toml says.
         let hint = stale_server_hint("0.0.0-stale").unwrap();
         assert!(hint.contains("0.0.0-stale") && hint.contains("tenx tmux reload"));
+    }
+
+    #[test]
+    fn config_clears_a_foreign_pane_id() {
+        let conf = render_config();
+        assert!(conf.contains("set-environment -gu TMUX\n"));
+        assert!(conf.contains("set-environment -gu TMUX_PANE\n"));
     }
 
     #[test]
