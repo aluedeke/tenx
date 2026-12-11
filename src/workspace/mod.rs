@@ -977,8 +977,24 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
 
         // Let the stuck read end (empty file → parse error), then clean up.
-        drop(fs::OpenOptions::new().write(true).open(&fifo).unwrap());
-        while LOADING.lock().unwrap().contains(&dir) {
+        // A writer that opens and closes at once is not enough: seen on macOS
+        // in about 5% of runs, the reader, woken after the close, found no
+        // writer and stayed in `open` for good. So a writer stays open for a
+        // while, and again until the read is over. `O_NONBLOCK`: never wait
+        // here for a reader that isn't in `open` yet. Past the deadline the
+        // test fails and leaves the reader thread to the process's exit,
+        // since freeing it would take a blocking open — the hang itself.
+        use std::os::unix::fs::OpenOptionsExt;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while LOADING.lock().unwrap_or_else(|e| e.into_inner()).contains(&dir) {
+            if std::time::Instant::now() >= deadline {
+                let _ = fs::remove_dir_all(&dir);
+                panic!("the stuck read never ended");
+            }
+            if let Ok(writer) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo) {
+                thread::sleep(Duration::from_millis(50));
+                drop(writer);
+            }
             thread::sleep(Duration::from_millis(10));
         }
         let _ = fs::remove_dir_all(&dir);
