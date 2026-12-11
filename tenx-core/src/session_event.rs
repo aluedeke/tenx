@@ -276,7 +276,9 @@ pub fn on_socket(tmux: Option<&str>, socket: &str) -> bool {
 /// What a hook's `TMUX_PANE` does to the pane a session record keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneReport {
-    /// The hook ran in a pane of tenx's server: this is the agent's pane.
+    /// The hook ran in a pane of tenx's server — or `$TMUX` is gone (a
+    /// launch wrapper may unset it), and the pane id is taken as before:
+    /// this is the agent's pane.
     Set(String),
     /// The hook ran in another tmux: its pane id names some other pane on
     /// tenx's server (`%3` is `%3` on every server), so drop any kept one.
@@ -287,12 +289,14 @@ pub enum PaneReport {
 
 /// The pane a hook reports, given its `$TMUX`, its `$TMUX_PANE` and tenx's
 /// socket name. A pane id means something only on its own server, and an
-/// agent may run in a tmux of the user's own, outside tenx.
+/// agent may run in a tmux of the user's own, outside tenx: a `$TMUX` that
+/// names another server drops the pane.
 pub fn reported_pane(tmux: Option<&str>, tmux_pane: Option<&str>, socket: &str) -> PaneReport {
+    let tmux = tmux.filter(|t| !t.is_empty());
     match tmux_pane.filter(|p| !p.is_empty()) {
         None => PaneReport::Keep,
-        Some(pane) if on_socket(tmux, socket) => PaneReport::Set(pane.to_string()),
-        Some(_) => PaneReport::Clear,
+        Some(_) if tmux.is_some() && !on_socket(tmux, socket) => PaneReport::Clear,
+        Some(pane) => PaneReport::Set(pane.to_string()),
     }
 }
 
@@ -307,8 +311,10 @@ mod tests {
         // starts like tenx's.
         assert_eq!(reported_pane(Some("/private/tmp/tmux-501/default,99,0"), Some("%3"), "tenx"), PaneReport::Clear);
         assert_eq!(reported_pane(Some("/tmp/tmux-501/tenx-other,99,0"), Some("%3"), "tenx"), PaneReport::Clear);
-        // A pane id without `$TMUX` (stripped, or inherited outside tmux).
-        assert_eq!(reported_pane(None, Some("%3"), "tenx"), PaneReport::Clear);
+        // A pane id without `$TMUX`: a launch wrapper may unset it inside a
+        // tenx pane, so the pane is taken, as before.
+        assert_eq!(reported_pane(None, Some("%3"), "tenx"), PaneReport::Set("%3".into()));
+        assert_eq!(reported_pane(Some(""), Some("%3"), "tenx"), PaneReport::Set("%3".into()));
         // A test or `make try` server: the socket override decides.
         assert_eq!(reported_pane(Some("/tmp/tmux-501/try,7,0"), Some("%2"), "try"), PaneReport::Set("%2".into()));
         // No pane in the hook: nothing to say.
