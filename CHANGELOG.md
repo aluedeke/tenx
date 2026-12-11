@@ -5,6 +5,15 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.52.1] - 2026-12-11
+
+### Fixed
+
+- **tmux:** Keep a foreign TMUX_PANE out of tenx and its tests (#88)
+- **web:** Start the tenx web service on an SSH login after a restart (#89)
+
+[0.52.1]: https://github.com/aluedeke/tenx/compare/v0.52.0...v0.52.1
+
 ## [0.52.0] - 2026-12-10
 
 ### Added
