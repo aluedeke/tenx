@@ -261,8 +261,58 @@ fn group_has_command(group: &serde_json::Value, command: &str) -> bool {
         .is_some_and(|hs| hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()) == Some(command)))
 }
 
+/// Whether `$TMUX` (`<socket path>,<server pid>,<session index>`) names the
+/// tmux server on the socket called `socket` (`tmux -L <socket>` names the
+/// socket file so; the basename is the test).
+pub fn on_socket(tmux: Option<&str>, socket: &str) -> bool {
+    tmux.and_then(|v| v.split(',').next())
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .is_some_and(|name| name == socket)
+}
+
+/// What a hook's `TMUX_PANE` does to the pane a session record keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneReport {
+    /// The hook ran in a pane of tenx's server: this is the agent's pane.
+    Set(String),
+    /// The hook ran in another tmux: its pane id names some other pane on
+    /// tenx's server (`%3` is `%3` on every server), so drop any kept one.
+    Clear,
+    /// The hook says nothing about a pane: keep what the record has.
+    Keep,
+}
+
+/// The pane a hook reports, given its `$TMUX`, its `$TMUX_PANE` and tenx's
+/// socket name. A pane id means something only on its own server, and an
+/// agent may run in a tmux of the user's own, outside tenx.
+pub fn reported_pane(tmux: Option<&str>, tmux_pane: Option<&str>, socket: &str) -> PaneReport {
+    match tmux_pane.filter(|p| !p.is_empty()) {
+        None => PaneReport::Keep,
+        Some(pane) if on_socket(tmux, socket) => PaneReport::Set(pane.to_string()),
+        Some(_) => PaneReport::Clear,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pane_counts_only_on_tenx_s_own_server() {
+        use super::{reported_pane, PaneReport};
+        let tenx = Some("/private/tmp/tmux-501/tenx,4242,0");
+        assert_eq!(reported_pane(tenx, Some("%40"), "tenx"), PaneReport::Set("%40".into()));
+        // The user's own tmux (default socket), and one whose name only
+        // starts like tenx's.
+        assert_eq!(reported_pane(Some("/private/tmp/tmux-501/default,99,0"), Some("%3"), "tenx"), PaneReport::Clear);
+        assert_eq!(reported_pane(Some("/tmp/tmux-501/tenx-other,99,0"), Some("%3"), "tenx"), PaneReport::Clear);
+        // A pane id without `$TMUX` (stripped, or inherited outside tmux).
+        assert_eq!(reported_pane(None, Some("%3"), "tenx"), PaneReport::Clear);
+        // A test or `make try` server: the socket override decides.
+        assert_eq!(reported_pane(Some("/tmp/tmux-501/try,7,0"), Some("%2"), "try"), PaneReport::Set("%2".into()));
+        // No pane in the hook: nothing to say.
+        assert_eq!(reported_pane(tenx, None, "tenx"), PaneReport::Keep);
+        assert_eq!(reported_pane(tenx, Some(""), "tenx"), PaneReport::Keep);
+    }
+
     use super::*;
     use serde_json::json;
 

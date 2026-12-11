@@ -19,7 +19,6 @@
 
 use anyhow::{bail, Context, Result};
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -176,11 +175,7 @@ pub(crate) fn run(args: &[&str]) -> Result<String> {
 /// no subprocess needed, which matters because this runs on every keystroke
 /// path that decides "switch in place" vs "attach".
 pub fn inside_tenx_session() -> bool {
-    let sock = socket();
-    env::var("TMUX")
-        .ok()
-        .and_then(|v| v.split(',').next().map(|p| Path::new(p).file_name() == Some(OsStr::new(sock.as_str()))))
-        .unwrap_or(false)
+    tenx_core::session_event::on_socket(env::var("TMUX").ok().as_deref(), &socket())
 }
 
 /// Whether the tenx server is up with its session. `has-session` exits 1 (and

@@ -115,12 +115,14 @@ fn try_run(agent_token: &str, pid_override: Option<u32>) -> Option<()> {
             {
                 record.prompt = tenx_core::subagent::prompt_label(p, 80);
             }
-            if let Ok(pane) = std::env::var("TMUX_PANE") {
-                // The hook runs in the agent's pane; keep it for the overlay's
-                // approve-in-place preview. Stored as a bare pane id.
-                if !pane.is_empty() {
-                    record.tmux = Some(pane);
-                }
+            // The hook runs in the agent's pane; keep it for the overlay's
+            // approve-in-place preview, stored as a bare pane id — only when
+            // that pane is on tenx's server (`reported_pane`).
+            let (tmux, pane) = (std::env::var("TMUX").ok(), std::env::var("TMUX_PANE").ok());
+            match tenx_core::session_event::reported_pane(tmux.as_deref(), pane.as_deref(), &crate::tmux::socket()) {
+                tenx_core::session_event::PaneReport::Set(pane) => record.tmux = Some(pane),
+                tenx_core::session_event::PaneReport::Clear => record.tmux = None,
+                tenx_core::session_event::PaneReport::Keep => {}
             }
             let _ = sessions::write_record(pid, &record);
         }
