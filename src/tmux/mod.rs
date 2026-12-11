@@ -479,14 +479,16 @@ pub fn ensure_session() -> Result<()> {
     // Start the server from $HOME, not from wherever tenx was run: a server
     // outlives the directory it was started in, and tenx is habitually run
     // from inside a task that later gets deleted.
-    let status = cmd()
+    let out = cmd()
         .current_dir(&home)
         .args(["-f", &conf.to_string_lossy()])
         .args(["new-session", "-d", "-s", SESSION, "-n", HOME_WINDOW, "-c", &home])
-        .status()
+        .output()
         .context("run tmux new-session")?;
-    if !status.success() {
-        bail!("tmux new-session exited with {status}");
+    // Another tenx (a second launch, `tenx web`) started it at the same
+    // moment: that's what was wanted.
+    if !out.status.success() && !server_running() {
+        bail!("tmux new-session exited with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
 }

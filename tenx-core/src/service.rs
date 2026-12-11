@@ -256,6 +256,20 @@ pub fn says_background(plist: &str) -> bool {
     session_type_span(plist).is_some_and(|r| plist[r].trim() == "Background")
 }
 
+/// A `tenx` launch loads the installed service into the user domain when
+/// launchd runs it nowhere and nobody is logged in at the screen. The loader
+/// that loads it at each login is an agent of the screen login, so after a
+/// restart nothing starts `tenx web` until someone logs in there — an SSH
+/// login alone never does. While a screen login exists its loader had its
+/// turn, so a service that runs nowhere was stopped on purpose or failed to
+/// load, and is left alone. Only a user-domain install (`Background`): an
+/// older one belongs to the screen login's domain, which `service restart`
+/// moves. Never for a tenx on another tmux server (`TENX_TMUX_SOCKET`,
+/// `make try`): the service would start the default one.
+pub fn load_on_launch(plist: &str, loaded_in_user_domain: bool, loaded_in_old_domain: bool, screen_login: bool, other_tmux_server: bool) -> bool {
+    says_background(plist) && !loaded_in_user_domain && !loaded_in_old_domain && !screen_login && !other_tmux_server
+}
+
 /// systemd's quoting for one word of `ExecStart=` / `Environment=`.
 fn systemd_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=,+@".contains(c)) {
@@ -330,6 +344,26 @@ mod tests {
         assert_eq!(with_background_session(tabs), None);
         // A list of session types is left alone: not ours to rewrite.
         assert_eq!(with_background_session("<dict><key>LimitLoadToSessionType</key><array><string>Aqua</string></array></dict>"), None);
+    }
+
+    #[test]
+    fn a_launch_loads_a_user_domain_service_that_runs_nowhere() {
+        let plist = launchd_plist(&unit());
+        // After a restart with no screen login yet (an SSH login only).
+        assert!(load_on_launch(&plist, false, false, false, false));
+        // Already running, in either domain: left alone.
+        assert!(!load_on_launch(&plist, true, false, false, false));
+        assert!(!load_on_launch(&plist, false, true, false, false));
+        // Someone is logged in at the screen: its loader had its turn, so a
+        // service that runs nowhere was stopped on purpose.
+        assert!(!load_on_launch(&plist, false, false, true, false));
+        // A tenx on another tmux server (`make try`) leaves the real one alone.
+        assert!(!load_on_launch(&plist, false, false, false, true));
+        // An older install for the screen login's domain: `service restart` moves it.
+        let aqua = plist.replace("<string>Background</string>", "<string>Aqua</string>");
+        assert!(!load_on_launch(&aqua, false, false, false, false));
+        let none = plist.replace("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n", "");
+        assert!(!load_on_launch(&none, false, false, false, false));
     }
 
     #[test]

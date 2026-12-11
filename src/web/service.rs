@@ -8,8 +8,11 @@
 //! or a logout ends along with every agent in it. launchd loads nothing into
 //! the user domain from `~/Library/LaunchAgents` by itself, so a second, tiny
 //! agent of the screen login (the loader) loads it at each login; `install`
-//! loads it at once. An install from an earlier release, in `gui/<uid>`, is
-//! moved by the next `install` or `restart`.
+//! loads it at once, and until a screen login after a restart, every `tenx`
+//! launch loads it when it runs nowhere (`ensure_loaded`) — an SSH login
+//! alone starts nothing.
+//! An install from an earlier release, in `gui/<uid>`, is moved by the next
+//! `install` or `restart`.
 //!
 //! The service starts with launchd's/systemd's bare environment, and if the
 //! tmux server isn't up yet `tenx web` starts it — so every pane would
@@ -161,6 +164,7 @@ fn reload_plist(path: &Path) -> Result<()> {
 }
 
 pub fn install(listen: &str, port: u16, dev_origins: &[String]) -> Result<()> {
+    let _lock = lock()?;
     let program = program()?;
     let mut args = vec!["web".to_string(), "--listen".into(), listen.to_string(), "--port".into(), port.to_string()];
     for o in dev_origins {
@@ -213,6 +217,7 @@ pub fn install(listen: &str, port: u16, dev_origins: &[String]) -> Result<()> {
 /// program Homebrew's tenx wants when that changed. Nothing to do (and
 /// no error) when it isn't installed, so `make install` can always call it.
 pub fn restart() -> Result<()> {
+    let _lock = lock()?;
     if cfg!(target_os = "macos") {
         if !plist_path()?.exists() {
             println!("tenx web service not installed — nothing to restart");
@@ -285,7 +290,82 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
+/// Start the installed service when launchd runs it nowhere and nobody is
+/// logged in at the screen, whose loader would have loaded it
+/// (`tenx_core::service::load_on_launch`). Called on every `tenx` launch,
+/// an SSH login's too; best-effort and silent, since it runs before tmux
+/// takes the terminal. macOS only: systemd starts a user unit by itself.
+///
+/// The tmux server is started first, from this launch: `tenx web` starts it
+/// too when it's down, and the two racing for the session would fail this
+/// launch — and a server the service started would give every pane launchd's
+/// bare environment instead of the login shell's. A failed load is a line in
+/// `web.log`.
+pub fn ensure_loaded() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Ok(path) = plist_path() else { return };
+    if !path.exists() {
+        return;
+    }
+    let user = domain();
+    // The common case — it runs — costs one `launchctl`.
+    if loaded_in(&user).unwrap_or(true) {
+        return;
+    }
+    // Never between a `service restart`/`uninstall`'s unload and its load.
+    let Ok(Some(_lock)) = try_lock() else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let old = service::old_launchd_domain(uid());
+    // The screen login's domain exists while someone is logged in there.
+    let screen_login = run(Command::new("launchctl").args(["print", &old])).map(|o| o.status.success()).unwrap_or(true);
+    let in_old = loaded_in(&old).unwrap_or(true);
+    let other_server = std::env::var_os("TENX_TMUX_SOCKET").is_some_and(|s| !s.is_empty());
+    if !service::load_on_launch(&text, loaded_in(&user).unwrap_or(true), in_old, screen_login, other_server) {
+        return;
+    }
+    if crate::tmux::ensure_session().is_err() {
+        return;
+    }
+    let Ok(out) = run(Command::new("launchctl").args(["bootstrap", &user]).arg(&path)) else { return };
+    // A screen login's loader may race this one: then it runs, and all is well.
+    if !out.status.success() && !loaded_in(&user).unwrap_or(true) {
+        if let Ok(log) = log_path() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = writeln!(f, "tenx: could not start the web service at launch: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+        }
+    }
+}
+
+/// `~/.config/tenx/web-service.lock`: held by `install`, `restart` and
+/// `uninstall` while they change the service, so a `tenx` launch's
+/// [`ensure_loaded`] never loads it in their gap.
+fn lock_path() -> Result<PathBuf> {
+    Ok(home()?.join(".config").join("tenx").join("web-service.lock"))
+}
+
+fn lock() -> Result<crate::git::RepoLock> {
+    let path = lock_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::git::lock_file(&path)
+}
+
+/// [`lock`] without waiting: `None` while another process holds it.
+fn try_lock() -> Result<Option<crate::git::RepoLock>> {
+    let path = lock_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::git::try_lock_file(&path)
+}
+
 pub fn uninstall() -> Result<()> {
+    let _lock = lock()?;
     if cfg!(target_os = "macos") {
         let path = plist_path()?;
         // The files go even when an unload fails, or the loader would load

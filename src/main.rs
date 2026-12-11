@@ -405,6 +405,13 @@ fn open() -> Result<()> {
     // guarantees a watcher exists. No-op when one is already running.
     cli::watch::ensure_running(&bin);
 
+    // Read before `ensure_loaded`, which may start the server.
+    let fresh_server = !tmux::server_running();
+
+    // The same for an installed `tenx web` service: after a restart only a
+    // screen login starts it, so an SSH login would find the page down.
+    web::service::ensure_loaded();
+
     // One-time, best-effort: wire up the session integrations for whichever
     // agents are installed, so state reporting works without a manual setup
     // step. Sentinel-guarded (see `auto_setup`), so it runs once and never
@@ -433,7 +440,7 @@ fn open() -> Result<()> {
         // Anywhere else — a plain terminal, or a pane of some other tmux —
         // the client: the column beside the session, embedded in this
         // terminal (`tui::client`). It starts the server if needed.
-        if !tmux::server_running() {
+        if fresh_server {
             eprintln!("  creating session '{}'", tmux::SESSION);
         }
         if let Some(hint) = &stale {
