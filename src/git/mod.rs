@@ -147,6 +147,21 @@ pub fn lock_file(path: &Path) -> Result<RepoLock> {
     Ok(RepoLock { _file: file })
 }
 
+/// [`lock_file`] without waiting: `None` while another process holds it.
+pub fn try_lock_file(path: &Path) -> Result<Option<RepoLock>> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open lock file {}", path.display()))?;
+    match flock(&file, true) {
+        Ok(()) => Ok(Some(RepoLock { _file: file })),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
+}
+
 /// Return the short hash + subject of the latest commit on the branch new
 /// tasks start from ([`base_ref`]), e.g. `"a1b2c3d feat: …"`.
 pub fn last_commit(bare_repo_path: &Path) -> Option<String> {

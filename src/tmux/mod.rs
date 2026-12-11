@@ -491,16 +491,18 @@ pub fn ensure_session() -> Result<()> {
     // run in. A server copies its starter's environment into its global one,
     // which `run-shell` jobs inherit — where that pane id names some other
     // pane. tmux sets both itself for every pane it starts.
-    let status = cmd()
+    let out = cmd()
         .current_dir(&home)
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .args(["-f", &conf.to_string_lossy()])
         .args(["new-session", "-d", "-s", SESSION, "-n", HOME_WINDOW, "-c", &home])
-        .status()
+        .output()
         .context("run tmux new-session")?;
-    if !status.success() {
-        bail!("tmux new-session exited with {status}");
+    // Another tenx (a second launch, `tenx web`) started it at the same
+    // moment: that's what was wanted.
+    if !out.status.success() && !server_running() {
+        bail!("tmux new-session exited with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(())
 }
