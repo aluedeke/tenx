@@ -95,11 +95,9 @@ impl Harness {
         let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
         c.env("TENX_TMUX_SOCKET", &self.socket).env("HOME", self.root.join("home")).env("PATH", path);
         // Both, as tenx drops them when it starts its server or attaches to
-        // it: a pane id means something only on its own server. Left set, the outer
-        // terminal's `TMUX_PANE` (`%1`, `%3`, …) is what `internal
-        // session-event` records as the agent's pane — on this test server
-        // that id can be another task's pane, and the session then counts
-        // for that task.
+        // it: they describe the outer terminal's tmux, never this test server
+        // (`tenx_core::session_event::reported_pane`). A hook in a pane gets
+        // them from `tenx_in_pane`.
         c.env_remove("TMUX").env_remove("TMUX_PANE");
         c
     }
@@ -110,6 +108,17 @@ impl Harness {
         let out = self.tmux_out(&["list-panes", "-t", &format!("tenx:{slug}"), "-F", "#{pane_pid} #{pane_id}"]);
         let (pid, id) = out.lines().next().and_then(|l| l.split_once(' ')).expect("a pane");
         (pid.to_string(), id.to_string())
+    }
+
+    /// `tenx` as a hook in `pane` of the test server runs it: with the
+    /// `TMUX` and `TMUX_PANE` tmux gives that pane.
+    fn tenx_in_pane(&self, pane: &str) -> Command {
+        let tmux = self.tmux_out(&["display-message", "-p", "-t", pane, "#{socket_path},#{pid},#{session_id}"]);
+        // `#{session_id}` is `$0`; `$TMUX` carries the bare number.
+        let tmux = tmux.trim().replacen(",$", ",", 1);
+        let mut c = self.tenx();
+        c.env("TMUX", tmux).env("TMUX_PANE", pane);
+        c
     }
 
     fn tmux_out(&self, args: &[&str]) -> String {
@@ -556,9 +565,8 @@ fn codex_task_launches_and_reports_state_through_the_registry() {
     let (pane_pid, pane_id) = h.agent_pane("cx-task");
     let payload = format!(r#"{{"hook_event_name":"UserPromptSubmit","cwd":"{}"}}"#, task_dir.display());
     let mut child = h
-        .tenx()
+        .tenx_in_pane(&pane_id)
         .args(["internal", "session-event", "--agent", "codex", "--pid", &pane_pid])
-        .env("TMUX_PANE", &pane_id)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -580,13 +588,32 @@ fn codex_task_launches_and_reports_state_through_the_registry() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(status, "working", "codex UserPromptSubmit should surface as working");
+    let record = h.root.join(format!("home/.config/tenx/sessions/{pane_pid}.json"));
+    let kept_pane = || -> Option<String> {
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+        json["tmux"].as_str().map(str::to_string)
+    };
+    assert_eq!(kept_pane().as_deref(), Some(pane_id.as_str()), "the hook's pane is kept");
+
+    // The same agent reporting from a pane of another tmux: that id names
+    // some other pane on tenx's server, so none is kept.
+    let mut child = h
+        .tenx()
+        .args(["internal", "session-event", "--agent", "codex", "--pid", &pane_pid])
+        .env("TMUX", "/tmp/tmux-501/default,1,0")
+        .env("TMUX_PANE", &pane_id)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(kept_pane(), None, "a foreign pane id is dropped");
 
     // SessionEnd removes the record → the task falls back to idle.
     let payload = format!(r#"{{"hook_event_name":"SessionEnd","cwd":"{}"}}"#, task_dir.display());
     let mut child = h
-        .tenx()
+        .tenx_in_pane(&pane_id)
         .args(["internal", "session-event", "--agent", "codex", "--pid", &pane_pid])
-        .env("TMUX_PANE", &pane_id)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -794,9 +821,8 @@ fn repo_less_and_adhoc_sessions_are_tasks_that_can_be_driven() {
     let event = |name: &str| {
         let payload = format!(r#"{{"hook_event_name":"{name}","cwd":"{}","session_id":"s1"}}"#, task.display());
         let mut child = h
-            .tenx()
+            .tenx_in_pane(&pane_id)
             .args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid])
-            .env("TMUX_PANE", &pane_id)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1337,7 +1363,7 @@ fn web_pushes_a_blocked_task_to_subscribed_browsers() {
     let (pane_pid, pane_id) = h.agent_pane("push-task");
     let task_dir = h.root.join("ws/tasks/push-task");
     let payload = format!(r#"{{"hook_event_name":"Notification","notification_type":"agent_needs_input","cwd":"{}"}}"#, task_dir.display());
-    let mut child = h.tenx().args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid]).env("TMUX_PANE", &pane_id).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = h.tenx_in_pane(&pane_id).args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid]).stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
     assert!(child.wait().unwrap().success());
     let msg = receive("the blocked task");
@@ -1868,9 +1894,8 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
         let (pane_pid, pane_id) = h.agent_pane(slug);
         let payload = format!(r#"{{"hook_event_name":"{name}","cwd":"{}","session_id":"{slug}"}}"#, task.display());
         let mut child = h
-            .tenx()
+            .tenx_in_pane(&pane_id)
             .args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid])
-            .env("TMUX_PANE", &pane_id)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
