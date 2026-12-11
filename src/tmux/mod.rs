@@ -479,8 +479,14 @@ pub fn ensure_session() -> Result<()> {
     // Start the server from $HOME, not from wherever tenx was run: a server
     // outlives the directory it was started in, and tenx is habitually run
     // from inside a task that later gets deleted.
+    // `TMUX` and `TMUX_PANE` name a client and a pane of the tmux tenx was
+    // run in. A server copies its starter's environment into its global one,
+    // which `run-shell` jobs inherit — where that pane id names some other
+    // pane. tmux sets both itself for every pane it starts.
     let status = cmd()
         .current_dir(&home)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .args(["-f", &conf.to_string_lossy()])
         .args(["new-session", "-d", "-s", SESSION, "-n", HOME_WINDOW, "-c", &home])
         .status()
@@ -502,6 +508,8 @@ pub fn start_session_with(env: &[(String, String)], size: (u32, u32)) -> Result<
     if !env.is_empty() {
         c.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
+    // Not from the old server's environment either (see `ensure_session`).
+    c.env_remove("TMUX").env_remove("TMUX_PANE");
     let (x, y) = (size.0.max(80).to_string(), size.1.max(24).to_string());
     let status = c
         .current_dir(&home)
