@@ -81,6 +81,9 @@ impl Harness {
     fn tmux(&self) -> Command {
         let mut c = Command::new(&self.tmux);
         c.args(["-L", &self.socket]);
+        // A server copies its starter's environment into its global one,
+        // which `run-shell` jobs inherit: no outer pane id in it.
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
         // The server's environment is what its panes inherit; anything that
         // runs this build's `tenx` in a pane must see the isolated home.
         c.env("HOME", self.root.join("home"));
@@ -91,8 +94,22 @@ impl Harness {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tenx"));
         let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
         c.env("TENX_TMUX_SOCKET", &self.socket).env("HOME", self.root.join("home")).env("PATH", path);
-        c.env_remove("TMUX");
+        // Both, as tenx drops them for every tmux it starts or attaches: a
+        // pane id means something only on its own server. Left set, the outer
+        // terminal's `TMUX_PANE` (`%1`, `%3`, …) is what `internal
+        // session-event` records as the agent's pane — on this test server
+        // that id can be another task's pane, and the session then counts
+        // for that task.
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
         c
+    }
+
+    /// A task window's first pane as `(pane_pid, pane_id)`: what a real hook
+    /// reports from — its agent's pid and the `TMUX_PANE` it runs in.
+    fn agent_pane(&self, slug: &str) -> (String, String) {
+        let out = self.tmux_out(&["list-panes", "-t", &format!("tenx:{slug}"), "-F", "#{pane_pid} #{pane_id}"]);
+        let (pid, id) = out.lines().next().and_then(|l| l.split_once(' ')).expect("a pane");
+        (pid.to_string(), id.to_string())
     }
 
     fn tmux_out(&self, args: &[&str]) -> String {
@@ -127,6 +144,7 @@ impl Harness {
     fn outer_tmux(&self) -> Command {
         let mut c = Command::new(&self.tmux);
         c.args(["-L", &self.outer()]);
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
         c
     }
 
@@ -535,16 +553,12 @@ fn codex_task_launches_and_reports_state_through_the_registry() {
 
     // A Codex hook event (keyed by the pane's own pid) drives the task to
     // Working through tenx's registry — the same path a real hook takes.
-    let pane_pid = h
-        .tmux_out(&["list-panes", "-t", "tenx:cx-task", "-F", "#{pane_pid}"])
-        .lines()
-        .next()
-        .unwrap()
-        .to_string();
+    let (pane_pid, pane_id) = h.agent_pane("cx-task");
     let payload = format!(r#"{{"hook_event_name":"UserPromptSubmit","cwd":"{}"}}"#, task_dir.display());
     let mut child = h
         .tenx()
         .args(["internal", "session-event", "--agent", "codex", "--pid", &pane_pid])
+        .env("TMUX_PANE", &pane_id)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -572,6 +586,7 @@ fn codex_task_launches_and_reports_state_through_the_registry() {
     let mut child = h
         .tenx()
         .args(["internal", "session-event", "--agent", "codex", "--pid", &pane_pid])
+        .env("TMUX_PANE", &pane_id)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -775,12 +790,13 @@ fn repo_less_and_adhoc_sessions_are_tasks_that_can_be_driven() {
 
     // wait: Working keeps it waiting until the timeout (exit 3); once the
     // turn is over it returns 0 at once.
-    let pane_pid = h.tmux_out(&["list-panes", "-t", &format!("tenx:{slug}"), "-F", "#{pane_pid}"]);
+    let (pane_pid, pane_id) = h.agent_pane(&slug);
     let event = |name: &str| {
         let payload = format!(r#"{{"hook_event_name":"{name}","cwd":"{}","session_id":"s1"}}"#, task.display());
         let mut child = h
             .tenx()
-            .args(["internal", "session-event", "--agent", "claude", "--pid", pane_pid.trim()])
+            .args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid])
+            .env("TMUX_PANE", &pane_id)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1318,10 +1334,10 @@ fn web_pushes_a_blocked_task_to_subscribed_browsers() {
     assert_eq!(receive("the test")["tag"], "tenx-test");
 
     // A task that starts waiting on you: pushed once, on the edge.
-    let pane_pid = h.tmux_out(&["list-panes", "-t", "tenx:push-task", "-F", "#{pane_pid}"]).lines().next().unwrap().to_string();
+    let (pane_pid, pane_id) = h.agent_pane("push-task");
     let task_dir = h.root.join("ws/tasks/push-task");
     let payload = format!(r#"{{"hook_event_name":"Notification","notification_type":"agent_needs_input","cwd":"{}"}}"#, task_dir.display());
-    let mut child = h.tenx().args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = h.tenx().args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid]).env("TMUX_PANE", &pane_id).stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
     assert!(child.wait().unwrap().success());
     let msg = receive("the blocked task");
@@ -1846,11 +1862,12 @@ fn scheduled_runs_start_end_time_out_and_stay_off_the_task_list() {
         serde_json::from_str::<Vec<serde_json::Value>>(&out).unwrap().into_iter().map(|r| r["run"].clone()).collect()
     };
     let event = |slug: &str, task: &Path, name: &str| {
-        let pane_pid = h.tmux_out(&["list-panes", "-t", &format!("tenx:{slug}"), "-F", "#{pane_pid}"]);
+        let (pane_pid, pane_id) = h.agent_pane(slug);
         let payload = format!(r#"{{"hook_event_name":"{name}","cwd":"{}","session_id":"{slug}"}}"#, task.display());
         let mut child = h
             .tenx()
-            .args(["internal", "session-event", "--agent", "claude", "--pid", pane_pid.trim()])
+            .args(["internal", "session-event", "--agent", "claude", "--pid", &pane_pid])
+            .env("TMUX_PANE", &pane_id)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
