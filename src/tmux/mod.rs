@@ -346,6 +346,14 @@ set -g @tenx_version "{version}"
 set -su terminal-overrides
 set -su terminal-features
 
+# A server copies the environment it was started with into its global one,
+# which run-shell jobs inherit. Started from inside another tmux, that holds
+# the other server's TMUX and TMUX_PANE: a pane id that names some other pane
+# here. tmux sets both itself for every pane, and TMUX (never TMUX_PANE) for
+# every job, so a job would see the foreign TMUX_PANE unless it is unset.
+set-environment -gu TMUX
+set-environment -gu TMUX_PANE
+
 set -g default-terminal "tmux-256color"
 set -ga terminal-overrides ",*:Tc"
 # No "faint" (SGR 2): terminals draw it at half brightness, and agents use
@@ -479,8 +487,14 @@ pub fn ensure_session() -> Result<()> {
     // Start the server from $HOME, not from wherever tenx was run: a server
     // outlives the directory it was started in, and tenx is habitually run
     // from inside a task that later gets deleted.
+    // `TMUX` and `TMUX_PANE` name a client and a pane of the tmux tenx was
+    // run in. A server copies its starter's environment into its global one,
+    // which `run-shell` jobs inherit — where that pane id names some other
+    // pane. tmux sets both itself for every pane it starts.
     let out = cmd()
         .current_dir(&home)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .args(["-f", &conf.to_string_lossy()])
         .args(["new-session", "-d", "-s", SESSION, "-n", HOME_WINDOW, "-c", &home])
         .output()
@@ -504,6 +518,8 @@ pub fn start_session_with(env: &[(String, String)], size: (u32, u32)) -> Result<
     if !env.is_empty() {
         c.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
+    // Not from the old server's environment either (see `ensure_session`).
+    c.env_remove("TMUX").env_remove("TMUX_PANE");
     let (x, y) = (size.0.max(80).to_string(), size.1.max(24).to_string());
     let status = c
         .current_dir(&home)
@@ -1334,6 +1350,13 @@ mod tests {
         // Cargo.toml says.
         let hint = stale_server_hint("0.0.0-stale").unwrap();
         assert!(hint.contains("0.0.0-stale") && hint.contains("tenx tmux reload"));
+    }
+
+    #[test]
+    fn config_clears_a_foreign_pane_id() {
+        let conf = render_config();
+        assert!(conf.contains("set-environment -gu TMUX\n"));
+        assert!(conf.contains("set-environment -gu TMUX_PANE\n"));
     }
 
     #[test]
