@@ -67,9 +67,10 @@ pub struct Record {
     pub session_id: Option<String>,
     #[serde(rename = "transcriptPath", skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
-    /// The pane the session runs in (`"tenx:@14.%40"`), captured from the
-    /// hook's `TMUX_PANE`. Only the pane id is kept in `Session`
-    /// (`tenx_core::dialog::pane_id`) — the overlay's approve-in-place preview
+    /// The pane the session runs in, a bare pane id (`"%40"`) from the hook's
+    /// `TMUX_PANE` — only when its `$TMUX` names tenx's server
+    /// (`tenx_core::session_event::reported_pane`). Read through
+    /// `tenx_core::dialog::pane_id` — the overlay's approve-in-place preview
     /// sends keys to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmux: Option<String>,

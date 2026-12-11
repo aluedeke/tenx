@@ -263,7 +263,10 @@ fn group_has_command(group: &serde_json::Value, command: &str) -> bool {
 
 /// Whether `$TMUX` (`<socket path>,<server pid>,<session index>`) names the
 /// tmux server on the socket called `socket` (`tmux -L <socket>` names the
-/// socket file so; the basename is the test).
+/// socket file so; the basename is the test). By name, not by whole path, on
+/// purpose: it is what tenx means by its server everywhere (`tmux -L`), and a
+/// second server under the same name in another `TMUX_TMPDIR` is a setup tenx
+/// never makes.
 pub fn on_socket(tmux: Option<&str>, socket: &str) -> bool {
     tmux.and_then(|v| v.split(',').next())
         .and_then(|path| std::path::Path::new(path).file_name())

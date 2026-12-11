@@ -95,11 +95,9 @@ impl Harness {
         let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
         c.env("TENX_TMUX_SOCKET", &self.socket).env("HOME", self.root.join("home")).env("PATH", path);
         // Both, as tenx drops them when it starts its server or attaches to
-        // it: a pane id means something only on its own server. Left set, the outer
-        // terminal's `TMUX_PANE` (`%1`, `%3`, …) is what `internal
-        // session-event` records as the agent's pane — on this test server
-        // that id can be another task's pane, and the session then counts
-        // for that task.
+        // it: they describe the outer terminal's tmux, never this test server
+        // (`tenx_core::session_event::reported_pane`). A hook in a pane gets
+        // them from `tenx_in_pane`.
         c.env_remove("TMUX").env_remove("TMUX_PANE");
         c
     }
@@ -116,8 +114,10 @@ impl Harness {
     /// `TMUX` and `TMUX_PANE` tmux gives that pane.
     fn tenx_in_pane(&self, pane: &str) -> Command {
         let tmux = self.tmux_out(&["display-message", "-p", "-t", pane, "#{socket_path},#{pid},#{session_id}"]);
+        // `#{session_id}` is `$0`; `$TMUX` carries the bare number.
+        let tmux = tmux.trim().replacen(",$", ",", 1);
         let mut c = self.tenx();
-        c.env("TMUX", tmux.trim().replace('$', "")).env("TMUX_PANE", pane);
+        c.env("TMUX", tmux).env("TMUX_PANE", pane);
         c
     }
 
