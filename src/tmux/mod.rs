@@ -349,7 +349,8 @@ set -su terminal-features
 # A server copies the environment it was started with into its global one,
 # which run-shell jobs inherit. Started from inside another tmux, that holds
 # the other server's TMUX and TMUX_PANE: a pane id that names some other pane
-# here. tmux sets both itself for every pane and job.
+# here. tmux sets both itself for every pane, and TMUX (never TMUX_PANE) for
+# every job, so a job would see the foreign TMUX_PANE unless it is unset.
 set-environment -gu TMUX
 set-environment -gu TMUX_PANE
 

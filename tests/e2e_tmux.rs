@@ -94,8 +94,8 @@ impl Harness {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tenx"));
         let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
         c.env("TENX_TMUX_SOCKET", &self.socket).env("HOME", self.root.join("home")).env("PATH", path);
-        // Both, as tenx drops them for every tmux it starts or attaches: a
-        // pane id means something only on its own server. Left set, the outer
+        // Both, as tenx drops them when it starts its server or attaches to
+        // it: a pane id means something only on its own server. Left set, the outer
         // terminal's `TMUX_PANE` (`%1`, `%3`, …) is what `internal
         // session-event` records as the agent's pane — on this test server
         // that id can be another task's pane, and the session then counts
