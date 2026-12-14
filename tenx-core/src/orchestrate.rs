@@ -97,12 +97,12 @@ pub struct Turn {
     pub replies: Vec<String>,
 }
 
-/// Split the last turn out of a parsed transcript. A user entry with no text
-/// is a tool result (Claude records those as `user` lines), not a prompt, so
-/// it doesn't start a turn.
+/// Split the last turn out of a parsed transcript. Only a prompt
+/// ([`prompt_text`]) starts a turn: not a tool result (Claude records those
+/// as `user` lines with no text), not a line the harness injected.
 pub fn last_turn(entries: &[Entry]) -> Turn {
-    let start = entries.iter().rposition(|e| e.role == Role::User && !e.text.is_empty());
-    let prompt = start.map(|i| entries[i].text.clone());
+    let start = entries.iter().rposition(|e| prompt_text(e).is_some());
+    let prompt = start.and_then(|i| prompt_text(&entries[i]));
     let from = start.map_or(0, |i| i + 1);
     let replies = entries[from..]
         .iter()
@@ -126,43 +126,96 @@ pub const TURNS_MAX: usize = 100;
 pub const TURNS_DEFAULT: usize = 20;
 /// Longest prompt or reply in a `tenx_get_transcript` result, in characters.
 pub const TURN_TEXT_MAX: usize = 4000;
-/// Most characters of prompts and replies in one result, all turns together:
-/// a client such as Claude on the web refuses a tool result much larger.
-pub const TURNS_TOTAL_MAX: usize = 100_000;
+/// Most bytes of the turns in one result, serialized as JSON: the tool result
+/// embeds that JSON once more as a string, and a client such as Claude on the
+/// web refuses a tool result much larger than twice this.
+pub const TURNS_TOTAL_MAX: usize = 50_000;
 
-/// What Claude Code writes as a `user` line that no one typed: system
-/// reminders, command and task notifications (all in tags), a skill's body,
-/// the marker of an interrupted turn, a compaction summary.
+/// What Claude Code writes as a `user` line that no one typed, when the line
+/// isn't marked as such (`isMeta` lines are `Role::Other` already, see
+/// `transcript`): system reminders, notifications and command output (in
+/// these tags), a skill's body, the marker of an interrupted turn, a
+/// compaction summary.
 const INJECTED_PREFIXES: &[&str] = &[
-    "<",
+    "<system-reminder>",
+    "<task-notification>",
+    "<local-command-",
+    "<bash-stdout>",
+    "<bash-stderr>",
     "Base directory for this skill",
     "[Request interrupted",
     "This session is being continued from a previous conversation",
     "Caveat: The messages below were generated",
 ];
 
-/// Whether an entry is a prompt someone sent (a person, or another agent
-/// through tenx), not a tool result or text the harness put in the user's place.
-pub fn is_prompt(e: &Entry) -> bool {
-    e.role == Role::User && !e.text.is_empty() && !INJECTED_PREFIXES.iter().any(|p| e.text.starts_with(p))
+/// The text between `<tag>` and `</tag>`, trimmed.
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{name}>"))? + start;
+    Some(text[start..end].trim())
+}
+
+/// The prompt an entry is, as a person would read it — `None` for anything
+/// else: an assistant line, a tool result, a line the harness injected. A
+/// typed slash command (`<command-name>/review</command-name>`) reads as
+/// `/review` with its arguments, a `!` command as `!ls`.
+pub fn prompt_text(e: &Entry) -> Option<String> {
+    if e.role != Role::User || e.text.is_empty() {
+        return None;
+    }
+    let t = e.text.as_str();
+    if let Some(name) = tag(t, "command-name") {
+        let args = tag(t, "command-args").unwrap_or("");
+        return Some(format!("{name} {args}").trim_end().to_string());
+    }
+    if let Some(cmd) = tag(t, "bash-input") {
+        return Some(format!("!{cmd}"));
+    }
+    if INJECTED_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// Where the last `prompts` exchanges of `entries` start: the index of the
+/// `prompts`-th prompt from the end, `None` when there are fewer — the caller
+/// then reads further back, or takes all it has.
+pub fn tail_start(entries: &[Entry], prompts: usize) -> Option<usize> {
+    let mut seen = 0;
+    for (i, e) in entries.iter().enumerate().rev() {
+        if prompt_text(e).is_some() {
+            seen += 1;
+            if seen == prompts {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Whether to read the transcript again for a reply that isn't there yet:
+/// the turn is over (`Done`) but its reply hasn't reached the file. Any other
+/// status has no reply on the way — working, a dialog, no live session.
+pub fn awaits_reply(has_reply: bool, status: TaskStatus) -> bool {
+    !has_reply && status == TaskStatus::Done
 }
 
 /// The last `max` exchanges of a transcript, oldest first — the conversation
-/// as a chat shows it (`tenx_get_transcript`). A prompt ([`is_prompt`])
+/// as a chat shows it (`tenx_get_transcript`). A prompt ([`prompt_text`])
 /// starts an exchange; a tool result or a line the harness injected doesn't,
 /// and only the assistant's prose counts as a reply. Anything said before the
-/// first prompt is left out.
+/// first prompt is left out. A message typed while the agent works reaches
+/// it inside the running turn, so it counts as part of that turn.
 pub fn turns(entries: &[Entry], max: usize) -> Vec<TimedTurn> {
     let mut out: Vec<TimedTurn> = Vec::new();
     for e in entries {
-        match e.role {
-            Role::User if is_prompt(e) => out.push(TimedTurn { at: e.iso.clone(), prompt: e.text.clone(), replies: vec![] }),
-            Role::Assistant if !e.text.is_empty() => {
-                if let Some(t) = out.last_mut() {
-                    t.replies.push(e.text.clone());
-                }
-            }
-            _ => {}
+        if let Some(prompt) = prompt_text(e) {
+            out.push(TimedTurn { at: e.iso.clone(), prompt, replies: vec![] });
+        } else if e.role == Role::Assistant && !e.text.is_empty()
+            && let Some(t) = out.last_mut()
+        {
+            t.replies.push(e.text.clone());
         }
     }
     let skip = out.len().saturating_sub(max);
@@ -178,8 +231,8 @@ fn cut(text: &mut String, max: usize) {
 
 /// Fits turns into one tool result: each prompt and reply cut to
 /// [`TURN_TEXT_MAX`] characters (an ellipsis marks a cut), then the oldest
-/// turns dropped until all fit [`TURNS_TOTAL_MAX`]. Returns how many were
-/// dropped; the newest turn is always kept.
+/// turns dropped until their JSON fits [`TURNS_TOTAL_MAX`] bytes. Returns how
+/// many were dropped; the newest turn is always kept.
 pub fn cap_turns(mut turns: Vec<TimedTurn>) -> (Vec<TimedTurn>, usize) {
     for t in &mut turns {
         cut(&mut t.prompt, TURN_TEXT_MAX);
@@ -187,7 +240,7 @@ pub fn cap_turns(mut turns: Vec<TimedTurn>) -> (Vec<TimedTurn>, usize) {
             cut(r, TURN_TEXT_MAX);
         }
     }
-    let size = |t: &TimedTurn| t.prompt.chars().count() + t.replies.iter().map(|r| r.chars().count()).sum::<usize>();
+    let size = |t: &TimedTurn| serde_json::to_string(t).map_or(0, |j| j.len());
     let mut total: usize = turns.iter().map(size).sum();
     let mut dropped = 0;
     while total > TURNS_TOTAL_MAX && turns.len() - dropped > 1 {
@@ -297,8 +350,43 @@ mod tests {
         let t = turns(&entries, TURNS_MAX);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].replies, vec!["first part", "second part"]);
-        assert!(is_prompt(&entry(Role::User, "a <div> is misaligned")));
-        assert!(!is_prompt(&entry(Role::Assistant, "hi")));
+        // `last_turn` (tenx_get_output) splits the same way.
+        assert_eq!(last_turn(&entries), Turn { prompt: Some("real question".into()), replies: vec!["first part".into(), "second part".into()] });
+        let p = |t: &str| prompt_text(&entry(Role::User, t));
+        assert_eq!(p("<div> is misaligned").as_deref(), Some("<div> is misaligned"));
+        assert_eq!(
+            p("<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>42</command-args>").as_deref(),
+            Some("/review 42")
+        );
+        assert_eq!(p("<command-name>/clear</command-name>\n<command-args></command-args>").as_deref(), Some("/clear"));
+        assert_eq!(p("<bash-input>ls</bash-input>").as_deref(), Some("!ls"));
+        assert_eq!(p("<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>"), None);
+        assert_eq!(prompt_text(&entry(Role::Assistant, "hi")), None);
+    }
+
+    #[test]
+    fn tail_start_finds_the_nth_prompt_from_the_end() {
+        let entries = vec![
+            entry(Role::User, "one"),
+            entry(Role::Assistant, "a"),
+            entry(Role::User, "two"),
+            entry(Role::User, "<system-reminder>x</system-reminder>"),
+            entry(Role::User, "three"),
+            entry(Role::Assistant, "c"),
+        ];
+        assert_eq!(tail_start(&entries, 1), Some(4));
+        assert_eq!(tail_start(&entries, 2), Some(2));
+        assert_eq!(tail_start(&entries, 3), Some(0));
+        assert_eq!(tail_start(&entries, 4), None);
+    }
+
+    #[test]
+    fn a_reply_is_awaited_only_after_a_finished_turn() {
+        assert!(awaits_reply(false, TaskStatus::Done));
+        assert!(!awaits_reply(true, TaskStatus::Done));
+        for s in [TaskStatus::Working, TaskStatus::Blocked, TaskStatus::Signaled, TaskStatus::Idle] {
+            assert!(!awaits_reply(false, s));
+        }
     }
 
     #[test]
@@ -314,7 +402,7 @@ mod tests {
         assert_eq!(dropped, 40 - t.len());
         assert!(t.len() < 40 && !t.is_empty());
         assert_eq!(t.last().unwrap().prompt, "39");
-        let total: usize = t.iter().map(|t| t.prompt.len() + t.replies[0].chars().count()).sum();
+        let total: usize = t.iter().map(|t| serde_json::to_string(t).unwrap().len()).sum();
         assert!(total <= TURNS_TOTAL_MAX);
     }
 }

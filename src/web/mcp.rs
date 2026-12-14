@@ -233,8 +233,7 @@ fn run_tool(call: Call, tabs: &Tabs, hub: &Hub, session: Option<&str>, focus: Re
             let mut list = read()?;
             let mut st = state(&task.path);
             let deadline = std::time::Instant::now() + REPLY_GRACE;
-            while list.last().is_some_and(|t| t.replies.is_empty())
-                && st.status != workspace::TaskStatus::Working
+            while tenx_core::orchestrate::awaits_reply(list.last().is_none_or(|t| !t.replies.is_empty()), st.status)
                 && std::time::Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(250));
@@ -355,7 +354,7 @@ fn settled_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Result<(te
     let mut turn = crate::cli::drive::last_turn(ws, task)?;
     let mut st = state(&task.path);
     let deadline = std::time::Instant::now() + REPLY_GRACE;
-    while turn.replies.is_empty() && st.status != workspace::TaskStatus::Working && std::time::Instant::now() < deadline {
+    while tenx_core::orchestrate::awaits_reply(!turn.replies.is_empty(), st.status) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
         turn = crate::cli::drive::last_turn(ws, task)?;
         st = state(&task.path);

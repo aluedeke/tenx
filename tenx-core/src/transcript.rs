@@ -96,7 +96,12 @@ fn parse_claude(v: &Value) -> Option<Entry> {
                 Value::Array(blocks) => join_text(blocks, &["text"]),
                 _ => String::new(),
             };
-            Some(Entry { hm, iso, role: Role::User, text: text.trim().to_string(), tools: vec![], title: None })
+            // Lines Claude Code writes in the user's place and marks as such
+            // (a slash command's expanded prompt, a skill's body, a compaction
+            // summary): not something anyone typed.
+            let injected = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"].iter().any(|k| v[*k].as_bool() == Some(true));
+            let role = if injected { Role::Other } else { Role::User };
+            Some(Entry { hm, iso, role, text: text.trim().to_string(), tools: vec![], title: None })
         }
         "assistant" => {
             let blocks = v["message"]["content"].as_array()?;
@@ -317,6 +322,15 @@ pub const INTERRUPT_GRACE_MS: i64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_lines_written_in_the_users_place_are_not_user_lines() {
+        let line = |extra: &str| format!(r#"{{"type":"user",{extra}"timestamp":"2026-11-13T15:00:00Z","message":{{"content":"Base directory for this skill: /x"}}}}"#);
+        assert_eq!(parse_line("claude", &line("")).unwrap().role, Role::User);
+        for flag in ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"] {
+            assert_eq!(parse_line("claude", &line(&format!(r#""{flag}":true,"#))).unwrap().role, Role::Other, "{flag}");
+        }
+    }
 
     #[test]
     fn a_turn_stopped_with_esc_is_read_from_the_transcript() {
