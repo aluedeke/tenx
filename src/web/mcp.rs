@@ -223,6 +223,32 @@ fn run_tool(call: Call, tabs: &Tabs, hub: &Hub, session: Option<&str>, focus: Re
                 "replies": turn.replies,
             }))
         }
+        Call::GetTranscript { workspace, task, turns } => {
+            let (ws, task) = find(&workspace, &task)?;
+            let read = || -> Result<Vec<tenx_core::orchestrate::TimedTurn>> {
+                Ok(tenx_core::orchestrate::turns(&crate::cli::drive::transcript_tail(&ws, &task, turns)?, turns))
+            };
+            // A settled turn's reply can reach the transcript a moment after the
+            // status says done, as in `settled_turn`.
+            let mut list = read()?;
+            let mut st = state(&task.path);
+            let deadline = std::time::Instant::now() + REPLY_GRACE;
+            while tenx_core::orchestrate::awaits_reply(list.last().is_none_or(|t| !t.replies.is_empty()), st.status)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(250));
+                list = read()?;
+                st = state(&task.path);
+            }
+            let (list, dropped) = tenx_core::orchestrate::cap_turns(list);
+            Ok(json!({
+                "task": task_id(&ws, &task),
+                "status": st.status.token(),
+                "waiting_for": st.waiting_for,
+                "turns": list,
+                "dropped": dropped,
+            }))
+        }
         Call::ReadScreen { workspace, task, lines } => {
             let (_, task) = find(&workspace, &task)?;
             let st = state(&task.path);
@@ -328,7 +354,7 @@ fn settled_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Result<(te
     let mut turn = crate::cli::drive::last_turn(ws, task)?;
     let mut st = state(&task.path);
     let deadline = std::time::Instant::now() + REPLY_GRACE;
-    while turn.replies.is_empty() && st.status != workspace::TaskStatus::Working && std::time::Instant::now() < deadline {
+    while tenx_core::orchestrate::awaits_reply(!turn.replies.is_empty(), st.status) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
         turn = crate::cli::drive::last_turn(ws, task)?;
         st = state(&task.path);

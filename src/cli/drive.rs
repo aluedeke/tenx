@@ -220,6 +220,47 @@ pub fn output(ws_dir: Option<&str>, task: &str, json: bool) -> Result<()> {
 /// the directory, in the task's configured agent's format. Also what
 /// `tenx web` reads aloud.
 pub(crate) fn last_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Result<orchestrate::Turn> {
+    Ok(orchestrate::last_turn(&transcript_entries(ws, task)?))
+}
+
+/// The end of the task's agent transcript, parsed: from the `prompts`-th
+/// last prompt on (`tenx_core::orchestrate::tail_start`). The file is read
+/// from its end, a growing piece at a time, so a long transcript is neither
+/// read nor parsed whole.
+pub(crate) fn transcript_tail(ws: &workspace::Workspace, task: &workspace::Task, prompts: usize) -> Result<Vec<tenx_core::transcript::Entry>> {
+    use std::io::{Read, Seek, SeekFrom};
+    // A task whose agent hasn't written a line yet has an empty conversation.
+    let Ok((agent, path)) = transcript_path(ws, task) else { return Ok(Vec::new()) };
+    let mut file = std::fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    let mut piece: u64 = 1 << 20;
+    loop {
+        let from = len.saturating_sub(piece);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(len - from).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        // A piece that starts mid-file starts mid-line: that line is dropped.
+        let whole = if from == 0 { &text[..] } else { text.split_once('\n').map_or("", |(_, rest)| rest) };
+        let entries: Vec<_> = whole.lines().filter_map(|l| tenx_core::transcript::parse_line(&agent, l)).collect();
+        match orchestrate::tail_start(&entries, prompts) {
+            Some(i) => return Ok(entries[i..].to_vec()),
+            None if from == 0 => return Ok(entries),
+            None => piece *= 4,
+        }
+    }
+}
+
+/// The task's agent transcript, parsed: the session that runs in the task
+/// directory itself, else the newest transcript for it (see [`last_turn`]).
+fn transcript_entries(ws: &workspace::Workspace, task: &workspace::Task) -> Result<Vec<tenx_core::transcript::Entry>> {
+    let (agent, path) = transcript_path(ws, task)?;
+    let text = std::fs::read_to_string(&path)?;
+    Ok(text.lines().filter_map(|l| tenx_core::transcript::parse_line(&agent, l)).collect())
+}
+
+/// The agent whose format the transcript is in, and the transcript's path.
+fn transcript_path(ws: &workspace::Workspace, task: &workspace::Task) -> Result<(String, std::path::PathBuf)> {
     let cwd = task.path.to_string_lossy().into_owned();
     let sessions = workspace::sessions::sessions();
     let live = sessions.iter().find(|s| match &s.task_dir {
@@ -234,7 +275,5 @@ pub(crate) fn last_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Re
     let Some(path) = crate::cli::agentlog::locate_transcript(&agent, &cwd, session_id) else {
         bail!("'{}' has no transcript yet", task.display_name);
     };
-    let text = std::fs::read_to_string(&path)?;
-    let entries: Vec<_> = text.lines().filter_map(|l| tenx_core::transcript::parse_line(&agent, l)).collect();
-    Ok(orchestrate::last_turn(&entries))
+    Ok((agent, path))
 }

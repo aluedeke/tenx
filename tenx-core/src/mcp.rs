@@ -123,7 +123,8 @@ const INSTRUCTIONS: &str = "tenx runs coding-agent tasks on Andreas's Mac: each 
 directory with git worktrees and an agent (usually Claude Code) in a tmux window. Start \
 with tenx_list_tasks. A task is named by its slug or a few words of its title (the \
 workspace is optional), so a task the user names needs no listing first. To drive one: \
-tenx_send_message, then tenx_wait until it settles, then tenx_get_output for the reply. \
+tenx_send_message, then tenx_wait until it settles, then tenx_get_output for the reply \
+(tenx_get_transcript for the conversation before it). \
 tenx_create_task starts a new one (no workspace = the adhoc workspace, for a question \
 without repos). A task whose status is 'blocked' waits on a dialog: tenx_read_screen \
 shows it, tenx_answer_permission answers a permission prompt. tenx_focus_task shows a task \
@@ -140,6 +141,8 @@ pub enum Call {
     ListTasks { workspace: Option<String>, status: Option<String>, query: Option<String> },
     GetTask { workspace: Option<String>, task: String },
     GetOutput { workspace: Option<String>, task: String },
+    /// `turns`: how many of the last exchanges.
+    GetTranscript { workspace: Option<String>, task: String, turns: usize },
     ReadScreen { workspace: Option<String>, task: String, lines: usize },
     /// `workspace: None` = the adhoc workspace; `repos: None` = all of the
     /// workspace's.
@@ -201,6 +204,14 @@ pub fn parse_call(params: &Value) -> Result<Call, String> {
         "tenx_get_output" => {
             let (workspace, task) = task()?;
             Call::GetOutput { workspace, task }
+        }
+        "tenx_get_transcript" => {
+            let (workspace, task) = task()?;
+            let turns = number(args, "turns")?
+                .map(|n| n as usize)
+                .unwrap_or(crate::orchestrate::TURNS_DEFAULT)
+                .clamp(1, crate::orchestrate::TURNS_MAX);
+            Call::GetTranscript { workspace, task, turns }
         }
         "tenx_read_screen" => {
             let (workspace, task) = task()?;
@@ -359,6 +370,22 @@ pub fn tools() -> Value {
             "Get agent reply",
             "The task's last prompt and everything its agent replied since, read from the transcript.",
             task_args.clone(),
+            &["task"],
+            read_only.clone(),
+        ),
+        tool(
+            "tenx_get_transcript",
+            "Get conversation",
+            "The task's conversation, read from its agent's transcript: the last `turns` exchanges (default 20, at \
+             most 100), oldest first, each a prompt with the time it was sent and what the agent replied, \
+             whether it was typed in a terminal, the web page or sent through this server. Tool calls, their \
+             results and text the agent's harness adds (system reminders, notifications) are left out; a long \
+             text is cut, and when the turns together are too long the oldest are dropped (`dropped` counts them).",
+            json!({
+                "workspace": ws,
+                "task": task,
+                "turns": { "type": "integer", "minimum": 1, "maximum": crate::orchestrate::TURNS_MAX, "description": "How many of the last exchanges (default 20)." },
+            }),
             &["task"],
             read_only.clone(),
         ),
@@ -546,6 +573,14 @@ mod tests {
             Ok(Call::Wait { workspace: Some("w".into()), task: "t".into(), timeout_secs: WAIT_MAX_SECS })
         );
         assert_eq!(
+            call(json!({"name": "tenx_get_transcript", "arguments": {"task": "t", "turns": 1000}})),
+            Ok(Call::GetTranscript { workspace: None, task: "t".into(), turns: crate::orchestrate::TURNS_MAX })
+        );
+        assert_eq!(
+            call(json!({"name": "tenx_get_transcript", "arguments": {"task": "t"}})),
+            Ok(Call::GetTranscript { workspace: None, task: "t".into(), turns: crate::orchestrate::TURNS_DEFAULT })
+        );
+        assert_eq!(
             call(json!({"name": "tenx_read_screen", "arguments": {"workspace": "w", "task": "t"}})),
             Ok(Call::ReadScreen { workspace: Some("w".into()), task: "t".into(), lines: SCREEN_DEFAULT_LINES })
         );
@@ -588,7 +623,7 @@ mod tests {
     fn every_listed_tool_is_callable() {
         let list = tools();
         let tools = list["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for t in tools {
             let mut args = Map::new();
             for key in t["inputSchema"]["required"].as_array().unwrap() {
