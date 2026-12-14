@@ -377,9 +377,10 @@ pub fn tools() -> Value {
             "tenx_get_transcript",
             "Get conversation",
             "The task's conversation, read from its agent's transcript: the last `turns` exchanges (default 20, at \
-             most 100), oldest first, each a prompt with the time it was sent and what the agent replied — every \
-             message, whether typed in a terminal, the web page or sent through this server. Tool calls and their \
-             results are left out.",
+             most 100), oldest first, each a prompt with the time it was sent and what the agent replied, \
+             whether it was typed in a terminal, the web page or sent through this server. Tool calls, their \
+             results and text the agent's harness adds (system reminders, notifications) are left out; a long \
+             text is cut, and when the turns together are too long the oldest are dropped (`dropped` counts them).",
             json!({
                 "workspace": ws,
                 "task": task,

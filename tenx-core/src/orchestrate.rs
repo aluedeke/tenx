@@ -124,17 +124,39 @@ pub struct TimedTurn {
 /// Most exchanges `turns` returns.
 pub const TURNS_MAX: usize = 100;
 pub const TURNS_DEFAULT: usize = 20;
+/// Longest prompt or reply in a `tenx_get_transcript` result, in characters.
+pub const TURN_TEXT_MAX: usize = 4000;
+/// Most characters of prompts and replies in one result, all turns together:
+/// a client such as Claude on the web refuses a tool result much larger.
+pub const TURNS_TOTAL_MAX: usize = 100_000;
+
+/// What Claude Code writes as a `user` line that no one typed: system
+/// reminders, command and task notifications (all in tags), a skill's body,
+/// the marker of an interrupted turn, a compaction summary.
+const INJECTED_PREFIXES: &[&str] = &[
+    "<",
+    "Base directory for this skill",
+    "[Request interrupted",
+    "This session is being continued from a previous conversation",
+    "Caveat: The messages below were generated",
+];
+
+/// Whether an entry is a prompt someone sent (a person, or another agent
+/// through tenx), not a tool result or text the harness put in the user's place.
+pub fn is_prompt(e: &Entry) -> bool {
+    e.role == Role::User && !e.text.is_empty() && !INJECTED_PREFIXES.iter().any(|p| e.text.starts_with(p))
+}
 
 /// The last `max` exchanges of a transcript, oldest first — the conversation
-/// as a chat shows it (`tenx_get_transcript`). Split as [`last_turn`] splits:
-/// a user entry with text starts an exchange, a tool result doesn't, and only
-/// the assistant's prose counts as a reply. Anything said before the first
-/// prompt is left out.
+/// as a chat shows it (`tenx_get_transcript`). A prompt ([`is_prompt`])
+/// starts an exchange; a tool result or a line the harness injected doesn't,
+/// and only the assistant's prose counts as a reply. Anything said before the
+/// first prompt is left out.
 pub fn turns(entries: &[Entry], max: usize) -> Vec<TimedTurn> {
     let mut out: Vec<TimedTurn> = Vec::new();
     for e in entries {
         match e.role {
-            Role::User if !e.text.is_empty() => out.push(TimedTurn { at: e.iso.clone(), prompt: e.text.clone(), replies: vec![] }),
+            Role::User if is_prompt(e) => out.push(TimedTurn { at: e.iso.clone(), prompt: e.text.clone(), replies: vec![] }),
             Role::Assistant if !e.text.is_empty() => {
                 if let Some(t) = out.last_mut() {
                     t.replies.push(e.text.clone());
@@ -145,6 +167,34 @@ pub fn turns(entries: &[Entry], max: usize) -> Vec<TimedTurn> {
     }
     let skip = out.len().saturating_sub(max);
     out.split_off(skip)
+}
+
+fn cut(text: &mut String, max: usize) {
+    if text.chars().count() > max {
+        *text = text.chars().take(max - 1).collect();
+        text.push('…');
+    }
+}
+
+/// Fits turns into one tool result: each prompt and reply cut to
+/// [`TURN_TEXT_MAX`] characters (an ellipsis marks a cut), then the oldest
+/// turns dropped until all fit [`TURNS_TOTAL_MAX`]. Returns how many were
+/// dropped; the newest turn is always kept.
+pub fn cap_turns(mut turns: Vec<TimedTurn>) -> (Vec<TimedTurn>, usize) {
+    for t in &mut turns {
+        cut(&mut t.prompt, TURN_TEXT_MAX);
+        for r in &mut t.replies {
+            cut(r, TURN_TEXT_MAX);
+        }
+    }
+    let size = |t: &TimedTurn| t.prompt.chars().count() + t.replies.iter().map(|r| r.chars().count()).sum::<usize>();
+    let mut total: usize = turns.iter().map(size).sum();
+    let mut dropped = 0;
+    while total > TURNS_TOTAL_MAX && turns.len() - dropped > 1 {
+        total -= size(&turns[dropped]);
+        dropped += 1;
+    }
+    (turns.split_off(dropped), dropped)
 }
 
 #[cfg(test)]
@@ -230,5 +280,41 @@ mod tests {
         assert!(turns(&[], 5).is_empty());
         // The last of them is the turn `last_turn` reports.
         assert_eq!(last_turn(&entries).prompt.as_deref(), Some(all[2].prompt.as_str()));
+    }
+
+    #[test]
+    fn turns_skip_what_the_harness_wrote_as_the_user() {
+        let entries = vec![
+            entry(Role::User, "real question"),
+            entry(Role::Assistant, "first part"),
+            entry(Role::User, "<system-reminder>\nnote\n</system-reminder>"),
+            entry(Role::User, "<task-notification>\n<task-id>x</task-id>"),
+            entry(Role::User, "Base directory for this skill: /x"),
+            entry(Role::User, "[Request interrupted by user]"),
+            entry(Role::User, "This session is being continued from a previous conversation that ran out of context."),
+            entry(Role::Assistant, "second part"),
+        ];
+        let t = turns(&entries, TURNS_MAX);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].replies, vec!["first part", "second part"]);
+        assert!(is_prompt(&entry(Role::User, "a <div> is misaligned")));
+        assert!(!is_prompt(&entry(Role::Assistant, "hi")));
+    }
+
+    #[test]
+    fn cap_turns_cuts_long_texts_and_drops_the_oldest() {
+        let turn = |p: &str, n: usize| TimedTurn { at: None, prompt: p.into(), replies: vec!["x".repeat(n)] };
+        let (t, dropped) = cap_turns(vec![turn("a", 10)]);
+        assert_eq!((t[0].replies[0].len(), dropped), (10, 0));
+        let (t, _) = cap_turns(vec![turn("a", TURN_TEXT_MAX + 50)]);
+        assert_eq!(t[0].replies[0].chars().count(), TURN_TEXT_MAX);
+        assert!(t[0].replies[0].ends_with('…'));
+        let many: Vec<_> = (0..40).map(|i| turn(&i.to_string(), TURN_TEXT_MAX)).collect();
+        let (t, dropped) = cap_turns(many);
+        assert_eq!(dropped, 40 - t.len());
+        assert!(t.len() < 40 && !t.is_empty());
+        assert_eq!(t.last().unwrap().prompt, "39");
+        let total: usize = t.iter().map(|t| t.prompt.len() + t.replies[0].chars().count()).sum();
+        assert!(total <= TURNS_TOTAL_MAX);
     }
 }

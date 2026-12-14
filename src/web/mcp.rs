@@ -225,13 +225,29 @@ fn run_tool(call: Call, tabs: &Tabs, hub: &Hub, session: Option<&str>, focus: Re
         }
         Call::GetTranscript { workspace, task, turns } => {
             let (ws, task) = find(&workspace, &task)?;
-            let st = state(&task.path);
-            let entries = crate::cli::drive::transcript_entries(&ws, &task)?;
+            let read = || -> Result<Vec<tenx_core::orchestrate::TimedTurn>> {
+                Ok(tenx_core::orchestrate::turns(&crate::cli::drive::transcript_tail(&ws, &task, turns)?, turns))
+            };
+            // A settled turn's reply can reach the transcript a moment after the
+            // status says done, as in `settled_turn`.
+            let mut list = read()?;
+            let mut st = state(&task.path);
+            let deadline = std::time::Instant::now() + REPLY_GRACE;
+            while list.last().is_some_and(|t| t.replies.is_empty())
+                && st.status != workspace::TaskStatus::Working
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(250));
+                list = read()?;
+                st = state(&task.path);
+            }
+            let (list, dropped) = tenx_core::orchestrate::cap_turns(list);
             Ok(json!({
                 "task": task_id(&ws, &task),
                 "status": st.status.token(),
                 "waiting_for": st.waiting_for,
-                "turns": tenx_core::orchestrate::turns(&entries, turns),
+                "turns": list,
+                "dropped": dropped,
             }))
         }
         Call::ReadScreen { workspace, task, lines } => {
