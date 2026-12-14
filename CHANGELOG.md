@@ -5,6 +5,18 @@ from commit messages by [git-cliff](https://git-cliff.org) when a release is cut
 (`scripts/release.sh`, see `cliff.toml`); nothing here is written by hand.
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.53.0] - 2026-12-14
+
+### Added
+
+- **mcp:** Add tenx_get_transcript, a task's last exchanges (#92)
+
+### Fixed
+
+- **sessions:** Keep only an agent pane on tenx's own server (#90)
+
+[0.53.0]: https://github.com/aluedeke/tenx/compare/v0.52.1...v0.53.0
+
 ## [0.52.1] - 2026-12-11
 
 ### Fixed
