@@ -223,6 +223,17 @@ fn run_tool(call: Call, tabs: &Tabs, hub: &Hub, session: Option<&str>, focus: Re
                 "replies": turn.replies,
             }))
         }
+        Call::GetTranscript { workspace, task, turns } => {
+            let (ws, task) = find(&workspace, &task)?;
+            let st = state(&task.path);
+            let entries = crate::cli::drive::transcript_entries(&ws, &task)?;
+            Ok(json!({
+                "task": task_id(&ws, &task),
+                "status": st.status.token(),
+                "waiting_for": st.waiting_for,
+                "turns": tenx_core::orchestrate::turns(&entries, turns),
+            }))
+        }
         Call::ReadScreen { workspace, task, lines } => {
             let (_, task) = find(&workspace, &task)?;
             let st = state(&task.path);

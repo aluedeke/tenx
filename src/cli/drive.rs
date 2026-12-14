@@ -220,6 +220,12 @@ pub fn output(ws_dir: Option<&str>, task: &str, json: bool) -> Result<()> {
 /// the directory, in the task's configured agent's format. Also what
 /// `tenx web` reads aloud.
 pub(crate) fn last_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Result<orchestrate::Turn> {
+    Ok(orchestrate::last_turn(&transcript_entries(ws, task)?))
+}
+
+/// The task's agent transcript, parsed: the session that runs in the task
+/// directory itself, else the newest transcript for it (see [`last_turn`]).
+pub(crate) fn transcript_entries(ws: &workspace::Workspace, task: &workspace::Task) -> Result<Vec<tenx_core::transcript::Entry>> {
     let cwd = task.path.to_string_lossy().into_owned();
     let sessions = workspace::sessions::sessions();
     let live = sessions.iter().find(|s| match &s.task_dir {
@@ -235,6 +241,5 @@ pub(crate) fn last_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Re
         bail!("'{}' has no transcript yet", task.display_name);
     };
     let text = std::fs::read_to_string(&path)?;
-    let entries: Vec<_> = text.lines().filter_map(|l| tenx_core::transcript::parse_line(&agent, l)).collect();
-    Ok(orchestrate::last_turn(&entries))
+    Ok(text.lines().filter_map(|l| tenx_core::transcript::parse_line(&agent, l)).collect())
 }
