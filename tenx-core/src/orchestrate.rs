@@ -101,8 +101,12 @@ pub struct Turn {
 /// ([`prompt_text`]) starts a turn: not a tool result (Claude records those
 /// as `user` lines with no text), not a line the harness injected.
 pub fn last_turn(entries: &[Entry]) -> Turn {
-    let start = entries.iter().rposition(|e| prompt_text(e).is_some());
-    let prompt = start.and_then(|i| prompt_text(&entries[i]));
+    // An interrupt ends the turn it stopped: what was said before it is no
+    // answer, so it starts an empty turn here (not in `turns`, which shows it
+    // as part of the conversation).
+    let interrupt = |e: &Entry| e.role == Role::User && e.text.starts_with("[Request interrupted");
+    let start = entries.iter().rposition(|e| prompt_text(e).is_some() || interrupt(e));
+    let prompt = start.and_then(|i| prompt_text(&entries[i]).or_else(|| Some(entries[i].text.clone())));
     let from = start.map_or(0, |i| i + 1);
     let replies = entries[from..]
         .iter()
@@ -126,10 +130,10 @@ pub const TURNS_MAX: usize = 100;
 pub const TURNS_DEFAULT: usize = 20;
 /// Longest prompt or reply in a `tenx_get_transcript` result, in characters.
 pub const TURN_TEXT_MAX: usize = 4000;
-/// Most bytes of the turns in one result, serialized as JSON: the tool result
-/// embeds that JSON once more as a string, and a client such as Claude on the
-/// web refuses a tool result much larger than twice this.
-pub const TURNS_TOTAL_MAX: usize = 50_000;
+/// Most bytes of the turns in one result, measured as the tool result carries
+/// them: serialized as JSON and that JSON embedded once more as a string. A
+/// client such as Claude on the web refuses a tool result much larger.
+pub const TURNS_TOTAL_MAX: usize = 60_000;
 
 /// What Claude Code writes as a `user` line that no one typed, when the line
 /// isn't marked as such (`isMeta` lines are `Role::Other` already, see
@@ -165,11 +169,16 @@ pub fn prompt_text(e: &Entry) -> Option<String> {
         return None;
     }
     let t = e.text.as_str();
-    if let Some(name) = tag(t, "command-name") {
+    // Only as Claude Code writes them: at the start, not quoted in a prompt.
+    if (t.starts_with("<command-message>") || t.starts_with("<command-name>"))
+        && let Some(name) = tag(t, "command-name")
+    {
         let args = tag(t, "command-args").unwrap_or("");
         return Some(format!("{name} {args}").trim_end().to_string());
     }
-    if let Some(cmd) = tag(t, "bash-input") {
+    if t.starts_with("<bash-input>")
+        && let Some(cmd) = tag(t, "bash-input")
+    {
         return Some(format!("!{cmd}"));
     }
     if INJECTED_PREFIXES.iter().any(|p| t.starts_with(p)) {
@@ -195,18 +204,19 @@ pub fn tail_start(entries: &[Entry], prompts: usize) -> Option<usize> {
 }
 
 /// Whether to read the transcript again for a reply that isn't there yet:
-/// the turn is over (`Done`) but its reply hasn't reached the file. Any other
-/// status has no reply on the way — working, a dialog, no live session.
+/// the turn is over (done, or ended with a bell, or the session ended) but
+/// its reply hasn't reached the file. A working agent or one waiting on a
+/// dialog has no reply on the way.
 pub fn awaits_reply(has_reply: bool, status: TaskStatus) -> bool {
-    !has_reply && status == TaskStatus::Done
+    !has_reply && !matches!(status, TaskStatus::Working | TaskStatus::Blocked)
 }
 
 /// The last `max` exchanges of a transcript, oldest first — the conversation
 /// as a chat shows it (`tenx_get_transcript`). A prompt ([`prompt_text`])
 /// starts an exchange; a tool result or a line the harness injected doesn't,
 /// and only the assistant's prose counts as a reply. Anything said before the
-/// first prompt is left out. A message typed while the agent works reaches
-/// it inside the running turn, so it counts as part of that turn.
+/// first prompt is left out. A message typed while the agent works is a
+/// prompt of its own (Claude records it as a queued command).
 pub fn turns(entries: &[Entry], max: usize) -> Vec<TimedTurn> {
     let mut out: Vec<TimedTurn> = Vec::new();
     for e in entries {
@@ -232,7 +242,8 @@ fn cut(text: &mut String, max: usize) {
 /// Fits turns into one tool result: each prompt and reply cut to
 /// [`TURN_TEXT_MAX`] characters (an ellipsis marks a cut), then the oldest
 /// turns dropped until their JSON fits [`TURNS_TOTAL_MAX`] bytes. Returns how
-/// many were dropped; the newest turn is always kept.
+/// many were dropped. The newest turn is always kept; when it alone is too
+/// long, its oldest replies go (a `[…]` reply first marks it).
 pub fn cap_turns(mut turns: Vec<TimedTurn>) -> (Vec<TimedTurn>, usize) {
     for t in &mut turns {
         cut(&mut t.prompt, TURN_TEXT_MAX);
@@ -240,14 +251,28 @@ pub fn cap_turns(mut turns: Vec<TimedTurn>) -> (Vec<TimedTurn>, usize) {
             cut(r, TURN_TEXT_MAX);
         }
     }
-    let size = |t: &TimedTurn| serde_json::to_string(t).map_or(0, |j| j.len());
+    let size = |t: &TimedTurn| serde_json::to_string(t).and_then(|j| serde_json::to_string(&j)).map_or(0, |j| j.len() + 1);
     let mut total: usize = turns.iter().map(size).sum();
     let mut dropped = 0;
     while total > TURNS_TOTAL_MAX && turns.len() - dropped > 1 {
         total -= size(&turns[dropped]);
         dropped += 1;
     }
-    (turns.split_off(dropped), dropped)
+    let mut kept = turns.split_off(dropped);
+    if let Some(last) = kept.last_mut()
+        && size(last) > TURNS_TOTAL_MAX
+    {
+        let mut cut_replies = false;
+        while last.replies.len() > 1 && size(last) > TURNS_TOTAL_MAX {
+            if cut_replies {
+                last.replies.remove(1);
+            } else {
+                last.replies[0] = "[…]".into();
+                cut_replies = true;
+            }
+        }
+    }
+    (kept, dropped)
 }
 
 #[cfg(test)]
@@ -350,7 +375,9 @@ mod tests {
         let t = turns(&entries, TURNS_MAX);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].replies, vec!["first part", "second part"]);
-        // `last_turn` (tenx_get_output) splits the same way.
+        // `last_turn` (tenx_get_output) splits the same way, but for an
+        // interrupt, which ends its turn there.
+        let entries: Vec<_> = entries.into_iter().filter(|e| !e.text.starts_with("[Request")).collect();
         assert_eq!(last_turn(&entries), Turn { prompt: Some("real question".into()), replies: vec!["first part".into(), "second part".into()] });
         let p = |t: &str| prompt_text(&entry(Role::User, t));
         assert_eq!(p("<div> is misaligned").as_deref(), Some("<div> is misaligned"));
@@ -382,11 +409,27 @@ mod tests {
 
     #[test]
     fn a_reply_is_awaited_only_after_a_finished_turn() {
-        assert!(awaits_reply(false, TaskStatus::Done));
-        assert!(!awaits_reply(true, TaskStatus::Done));
-        for s in [TaskStatus::Working, TaskStatus::Blocked, TaskStatus::Signaled, TaskStatus::Idle] {
+        for s in [TaskStatus::Done, TaskStatus::Signaled, TaskStatus::Idle] {
+            assert!(awaits_reply(false, s));
+            assert!(!awaits_reply(true, s));
+        }
+        for s in [TaskStatus::Working, TaskStatus::Blocked] {
             assert!(!awaits_reply(false, s));
         }
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_last_turn_but_not_the_conversation() {
+        let entries = vec![
+            entry(Role::User, "write it"),
+            entry(Role::Assistant, "half of it"),
+            entry(Role::User, "[Request interrupted by user]"),
+        ];
+        let t = last_turn(&entries);
+        assert_eq!(t.prompt.as_deref(), Some("[Request interrupted by user]"));
+        assert!(t.replies.is_empty());
+        assert_eq!(turns(&entries, 5).len(), 1);
+        assert_eq!(prompt_text(&entry(Role::User, "why does <bash-input>ls</bash-input> show?")).as_deref(), Some("why does <bash-input>ls</bash-input> show?"));
     }
 
     #[test]
@@ -402,7 +445,14 @@ mod tests {
         assert_eq!(dropped, 40 - t.len());
         assert!(t.len() < 40 && !t.is_empty());
         assert_eq!(t.last().unwrap().prompt, "39");
-        let total: usize = t.iter().map(|t| serde_json::to_string(t).unwrap().len()).sum();
-        assert!(total <= TURNS_TOTAL_MAX);
+        let json = serde_json::to_string(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert!(json.len() <= TURNS_TOTAL_MAX + 100);
+        // One turn longer than the limit keeps its newest replies.
+        let long = TimedTurn { at: None, prompt: "p".into(), replies: (0..40).map(|i| format!("{i} {}", "y".repeat(3000))).collect() };
+        let (t, dropped) = cap_turns(vec![long]);
+        assert_eq!(dropped, 0);
+        assert_eq!(t[0].replies[0], "[…]");
+        assert!(t[0].replies.last().unwrap().starts_with("39 "));
+        assert!(serde_json::to_string(&serde_json::to_string(&t[0]).unwrap()).unwrap().len() <= TURNS_TOTAL_MAX);
     }
 }

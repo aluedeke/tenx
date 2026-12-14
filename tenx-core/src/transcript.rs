@@ -90,6 +90,17 @@ fn parse_claude(v: &Value) -> Option<Entry> {
     let hm = hm_from_iso(iso.as_deref());
     match v["type"].as_str()? {
         "ai-title" => v["aiTitle"].as_str().map(|t| title_entry(t, hm, iso)),
+        // A message typed while the agent works: Claude Code records it only as
+        // a queued command, never as a `user` line of its own.
+        "attachment" => {
+            let a = &v["attachment"];
+            let human = a["origin"]["kind"].as_str().is_none_or(|k| k == "human");
+            if a["type"].as_str() != Some("queued_command") || !human {
+                return None;
+            }
+            let text = a["prompt"].as_str()?.trim().to_string();
+            Some(Entry { hm, iso, role: Role::User, text, tools: vec![], title: None })
+        }
         "user" => {
             let text = match &v["message"]["content"] {
                 Value::String(s) => s.clone(),
@@ -322,6 +333,16 @@ pub const INTERRUPT_GRACE_MS: i64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_message_queued_mid_turn_is_a_user_line() {
+        let queued = r#"{"type":"attachment","timestamp":"2026-11-27T21:04:48Z","attachment":{"type":"queued_command","prompt":"also update the README","origin":{"kind":"human"}}}"#;
+        let e = parse_line("claude", queued).unwrap();
+        assert_eq!((e.role, e.text.as_str()), (Role::User, "also update the README"));
+        let other = r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"x","origin":{"kind":"task-notification"}}}"#;
+        assert!(parse_line("claude", other).is_none());
+        assert!(parse_line("claude", r#"{"type":"attachment","attachment":{"type":"file"}}"#).is_none());
+    }
 
     #[test]
     fn claude_lines_written_in_the_users_place_are_not_user_lines() {

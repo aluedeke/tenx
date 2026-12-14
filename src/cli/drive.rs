@@ -229,7 +229,8 @@ pub(crate) fn last_turn(ws: &workspace::Workspace, task: &workspace::Task) -> Re
 /// read nor parsed whole.
 pub(crate) fn transcript_tail(ws: &workspace::Workspace, task: &workspace::Task, prompts: usize) -> Result<Vec<tenx_core::transcript::Entry>> {
     use std::io::{Read, Seek, SeekFrom};
-    let (agent, path) = transcript_path(ws, task)?;
+    // A task whose agent hasn't written a line yet has an empty conversation.
+    let Ok((agent, path)) = transcript_path(ws, task) else { return Ok(Vec::new()) };
     let mut file = std::fs::File::open(&path)?;
     let len = file.metadata()?.len();
     let mut piece: u64 = 1 << 20;
